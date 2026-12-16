@@ -161,8 +161,9 @@ function stripMarkdownLine(line) {
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
-    .replace(/(\*\*|__)(.*?)\1/g, "$2")
-    .replace(/(\*|_)(.*?)\1/g, "$2")
+    // Emphasis markers only at word edges, so snake_case and 2*3 survive.
+    .replace(/(^|[^\w*_])(\*\*|__)(?=\S)(.+?)(?<=\S)\2(?![\w*_])/g, "$1$3")
+    .replace(/(^|[^\w*_])(\*|_)(?=\S)(.+?)(?<=\S)\2(?![\w*_])/g, "$1$3")
     .replace(/\s+/g, " ")
     .trim();
 }
