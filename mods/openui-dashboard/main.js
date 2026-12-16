@@ -1055,7 +1055,7 @@ export default class OpenUIDashboard extends View {
       );
     } else {
       for (const g of groups) {
-        body.child(this.renderSpaceGroup(g, { inWindow: false }));
+        body.child(this.renderSpaceGroup(g, { inWindow: false, t }));
       }
     }
 
@@ -1160,8 +1160,7 @@ export default class OpenUIDashboard extends View {
       .when(!isCollapsed, (el) => el.child(body));
   }
 
-  renderSpaceGroup(group, { inWindow }) {
-    const t = theme();
+  renderSpaceGroup(group, { inWindow, t = theme() }) {
     const sec = div().flex().flex_col().gap(6);
 
     sec.child(
@@ -1174,7 +1173,7 @@ export default class OpenUIDashboard extends View {
     );
 
     for (const page of group.active) {
-      sec.child(this.renderDashboardCard(page, { inWindow }));
+      sec.child(this.renderDashboardCard(page, { inWindow, t }));
     }
 
     if (group.ended.length > 0) {
@@ -1205,7 +1204,7 @@ export default class OpenUIDashboard extends View {
       );
       if (open) {
         for (const page of group.ended) {
-          sec.child(this.renderDashboardCard(page, { inWindow }));
+          sec.child(this.renderDashboardCard(page, { inWindow, t }));
         }
       }
     }
@@ -1213,8 +1212,7 @@ export default class OpenUIDashboard extends View {
     return sec;
   }
 
-  renderDashboardCard(page, { inWindow }) {
-    const t = theme();
+  renderDashboardCard(page, { inWindow, t = theme() }) {
     const isSelected = inWindow && this.selectedPageId === page.pageId;
     const iconEl = appIcon(page.program, 14, t);
     const touchedAge = shortAge(page.updated_at || page.ended_at);
@@ -1362,8 +1360,10 @@ export default class OpenUIDashboard extends View {
           .opacity(0.85)
           .child(
             renderOpenUI(page, {
+              t,
               interactive: false,
               compact: true,
+              preview: true,
               idPrefix: `preview-${page.pageId}`,
               resolveImageSrc: (src) => coordinator.resolveImageSrc(page, src, this.renderCx),
               resolveMermaid: (code) => coordinator.resolveMermaid(code, this.renderCx),
@@ -1375,9 +1375,8 @@ export default class OpenUIDashboard extends View {
     return card;
   }
 
-  renderPageView(pageId, { inWindow = false } = {}) {
+  renderPageView(pageId, { inWindow = false, t = theme() } = {}) {
     this.shownPage = pageId ?? null;
-    const t = theme();
     const page = pageId ? coordinator.pages.get(pageId) : null;
 
     if (!page) {
@@ -1720,6 +1719,7 @@ export default class OpenUIDashboard extends View {
     let renderedPage;
     try {
       renderedPage = renderOpenUI(page, {
+        t,
         interactive: true,
         compact: false,
         idPrefix: `full-${page.pageId}`,
@@ -2139,7 +2139,7 @@ export default class OpenUIDashboard extends View {
       );
     } else {
       for (const g of groups) {
-        leftPane.child(this.renderSpaceGroup(g, { inWindow: true }));
+        leftPane.child(this.renderSpaceGroup(g, { inWindow: true, t }));
       }
     }
 
@@ -2236,7 +2236,7 @@ export default class OpenUIDashboard extends View {
               .min_w(0)
               .h_full()
               .overflow_hidden()
-              .child(this.renderPageView(this.selectedPageId, { inWindow: true }))
+              .child(this.renderPageView(this.selectedPageId, { inWindow: true, t }))
           )
       );
     return this.frame ? windowFrame(view, this, this.frameMin) : view;

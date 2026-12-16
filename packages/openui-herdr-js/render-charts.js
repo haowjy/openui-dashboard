@@ -734,13 +734,29 @@ function showXLabel(i, n, compact) {
   return i % step === 0 && n - 1 - i > step / 2;
 }
 
+const CHART_RENDER_TYPES = new Set([
+  "SingleStackedBarChart",
+  "PieChart",
+  "RadialChart",
+  "BarChart",
+  "HorizontalBarChart",
+  "LineChart",
+  "AreaChart",
+  "RadarChart",
+  "ScatterChart",
+]);
+const CHART_DATA_TYPES = new Set(["Series", "Slice", "Point", "ScatterSeries"]);
+
 export function renderChartNode(node, keyId, _activeFormKey, ctx) {
+  const typeName = node.typeName;
+  if (CHART_DATA_TYPES.has(typeName)) return div();
+  if (!CHART_RENDER_TYPES.has(typeName)) return null;
   const { t, canvasBg, popoverBg, interactive, compact, getUiState, setUiState, focusable } = ctx;
   const sel = interactive && !compact;
   const p = node.props ?? {};
   const palette = chartPalette(t);
 
-  switch (node.typeName) {
+  switch (typeName) {
     case "SingleStackedBarChart": {
       const slices = normalizeSlices(p.labels, p.values);
       if (slices.length === 0 || slices.every((s) => s.value <= 0)) return div();

@@ -179,7 +179,15 @@ function near(a, b) {
   return Boolean(x && y) && Math.abs(x[0] - y[0]) + Math.abs(x[1] - y[1]) + Math.abs(x[2] - y[2]) < 32; // ~22 for a light theme's bright vs normal; ~56 between distinct pastels
 }
 
+let cachedPaletteKey = null;
+let cachedPalette = null;
+
 export function chartPalette(t) {
+  const key =
+    `${t.accent ?? ""}|${t.background ?? ""}|` +
+    `${t.ansi2 ?? ""}|${t.ansi3 ?? ""}|${t.ansi1 ?? ""}|${t.ansi5 ?? ""}|${t.ansi6 ?? ""}|${t.ansi4 ?? ""}|` +
+    `${t.ansi10 ?? ""}|${t.ansi11 ?? ""}|${t.ansi9 ?? ""}|${t.ansi13 ?? ""}|${t.ansi14 ?? ""}|${t.ansi12 ?? ""}`;
+  if (key === cachedPaletteKey && cachedPalette) return cachedPalette;
   const out = [];
   const add = (c) => {
     if (c && !out.some((o) => near(o, c))) out.push(c);
@@ -191,6 +199,8 @@ export function chartPalette(t) {
     const bright = t[`ansi${i + 8}`];
     add(bright && !near(bright, normal) ? bright : mixHex(normal, t.background, 0.45));
   }
+  cachedPaletteKey = key;
+  cachedPalette = out;
   return out;
 }
 

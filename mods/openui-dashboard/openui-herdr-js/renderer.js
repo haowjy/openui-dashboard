@@ -16,8 +16,78 @@ const RENDERERS = [
   renderFormNode,
 ];
 
+const PREVIEW_GAP_PX = 4;
+
+// Conservative minimum height (px) of a node rendered with `compact: true`.
+// Used by `preview: true` to skip siblings guaranteed to sit below the 36px clip.
+function estimateCompactMinHeight(node) {
+  if (!node || typeof node !== "object") return 0;
+  const p = node.props ?? {};
+  switch (node.typeName) {
+    case "CardHeader":
+      if (p.title && p.subtitle) return 32;
+      return p.title || p.subtitle ? 16 : 0;
+    case "InlineHeader":
+      if (p.heading && p.description) return 32;
+      return p.heading || p.description ? 16 : 0;
+    case "Callout":
+    case "TextCallout":
+      return p.title && p.description ? 36 : 24;
+    case "Separator":
+      return 4;
+    case "Label":
+    case "Tag":
+    case "TagBlock":
+    case "Buttons":
+    case "Button":
+    case "IconButton":
+    case "TextContent":
+    case "MarkDownRenderer":
+    case "Text":
+    case "BoldText":
+    case "IconText":
+      return 16;
+    case "Stack":
+    case "Card":
+      return 0;
+    default:
+      return 36;
+  }
+}
+
+function trimPreviewNode(node, budgetPx = 36) {
+  if (!node || typeof node !== "object") return { node, height: 0 };
+  const typeName = node.typeName;
+  const p = node.props ?? {};
+  if (
+    (typeName === "Stack" || typeName === "Card") &&
+    p.direction !== "row" &&
+    Array.isArray(p.children) &&
+    p.children.length > 0
+  ) {
+    const kept = [];
+    let used = 0;
+    for (const child of p.children) {
+      if (!child || typeof child !== "object") continue;
+      const remaining = budgetPx - used - (kept.length > 0 ? PREVIEW_GAP_PX : 0);
+      if (kept.length > 0 && remaining <= 0) break;
+      const sub = trimPreviewNode(child, Math.max(0, remaining));
+      if (!sub.node) continue;
+      if (kept.length > 0) used += PREVIEW_GAP_PX;
+      kept.push(sub.node);
+      used += sub.height;
+      if (used >= budgetPx) break;
+    }
+    return {
+      node: kept.length === p.children.length ? node : { ...node, props: { ...p, children: kept } },
+      height: used,
+    };
+  }
+  return { node, height: estimateCompactMinHeight(node) };
+}
+
 export function renderOpenUI(page, opts = {}) {
-  const { interactive = true, compact = false, idPrefix = "page", callbacks = {} } = opts;
+  const { interactive = true, compact = false, preview = false, idPrefix = "page", callbacks = {} } = opts;
   const getUiState = (k, fb) => (callbacks.getUiState ? callbacks.getUiState(k, fb) : fb);
   const setUiState = (k, v) => callbacks.setUiState?.(k, v);
   const getFormField = (fk, fn, fb) =>
@@ -67,18 +137,19 @@ export function renderOpenUI(page, opts = {}) {
       });
   }
 
-  const t = theme();
+  const t = opts.t ?? theme();
   const canvasBg = t.canvas || t.background;
   const inputBorder = t.input || t.border;
   const popoverBg = t.popover || t.surface;
 
-  const root = page?.evaluatedRoot ?? page?.parsed?.root;
-  if (!root) {
+  const rawRoot = page?.evaluatedRoot ?? page?.parsed?.root;
+  if (!rawRoot) {
     return div()
       .text_size(compact ? COMPACT_TYPE.xs : TYPE.sm)
       .text_color(t.muted)
       .child("No content yet.");
   }
+  const root = preview ? trimPreviewNode(rawRoot, 36).node : rawRoot;
 
   const controlsDisabled = !interactive;
   const nowMs = Date.now();
