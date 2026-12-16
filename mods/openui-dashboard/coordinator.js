@@ -73,6 +73,73 @@ function makeIo(machine = null) {
         return null;
       }
     },
+    async readTextStrict(filePath) {
+      return await readTextFile(filePath, machine ? { on: machine } : undefined);
+    },
+    async readdir(dirPath) {
+      try {
+        const res = await exec("ls", ["-1", "--", dirPath], opts);
+        if (res.code === 0) {
+          return res.stdout
+            .split("\n")
+            .map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s))
+            .filter(Boolean);
+        }
+      } catch {}
+      return null;
+    },
+    // Authoritative single-folder inspection on the slow path: distinguishes a
+    // genuinely missing directory from a transient exec error, and lists which
+    // state files and pending patches exist on disk.
+    async inspectPageDir(dirPath) {
+      const script =
+        'dir="$1"; ' +
+        '[ -d "$dir" ] || { printf "__MISSING__\\n"; exit 0; }; ' +
+        'printf "__EXISTS__\\n"; ' +
+        'for f in meta.json page.oui error.txt answers.jsonl; do ' +
+        '[ -f "$dir/$f" ] && printf "F\\t%s\\n" "$f"; ' +
+        'done; ' +
+        'if [ -d "$dir/patches" ]; then ' +
+        'for p in "$dir/patches"/*.oui; do ' +
+        '[ -f "$p" ] || continue; ' +
+        'b="${p##*/}"; ' +
+        'case "$b" in *\'\n\'*) continue ;; esac; ' +
+        'printf "P\\t%s\\n" "$b"; ' +
+        'done; ' +
+        'fi; ' +
+        'printf "__END__\\n"';
+      const res = await exec("sh", ["-c", script, "sh", dirPath], opts);
+      if (res.code !== 0) {
+        throw new Error(res.stderr?.trim() || `inspect failed (${label})`);
+      }
+      const lines = res.stdout.split("\n").map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
+      if (lines.includes("__MISSING__")) {
+        return { exists: false, files: new Set(), patches: [] };
+      }
+      let sawExists = false;
+      let sawEnd = false;
+      const files = new Set();
+      const patches = [];
+      for (const line of lines) {
+        if (!line) continue;
+        if (line === "__EXISTS__") {
+          sawExists = true;
+        } else if (line === "__END__") {
+          sawEnd = true;
+          break;
+        } else if (sawExists && line.startsWith("F\t")) {
+          files.add(line.slice(2));
+        } else if (sawExists && line.startsWith("P\t")) {
+          const pname = line.slice(2);
+          if (pname.endsWith(".oui") && isSafeName(pname)) patches.push(pname);
+        }
+      }
+      if (!sawExists || !sawEnd) {
+        throw new Error(`incomplete inspect output (${label})`);
+      }
+      patches.sort();
+      return { exists: true, files, patches };
+    },
     async writeText(filePath, text) {
       const script =
         'dir=$(dirname -- "$1") && mkdir -p -- "$dir" || exit 1; ' +
@@ -469,7 +536,7 @@ class DashboardCoordinator {
     // pageId (local or remote) -> last synced file-checksum fingerprint
     this.pageFingerprints = new Map();
     this.ageTimer = null;
-    this.lastSyncedDigest = null;
+    this.syncDirty = false;
     // paneId -> pageId for every open mode:"page" pane (splits & standalone tabs),
     // persisted via shared() so panes survive restarts and layout reloads.
     this.pagePanes = new Map();
@@ -552,35 +619,19 @@ class DashboardCoordinator {
     });
   }
 
-  // Every page field a view draws that a sync can change. A sync redraws views only
-  // when this changes, so a new field shown from sync state must be added here, or it
-  // updates only on the next unrelated redraw (at most the 60 s age tick).
-  viewStateDigest() {
-    const parts = [];
-    for (const [id, p] of this.pages) {
-      const prog = p.program ? `${p.program.key ?? ""}:${p.program.name ?? ""}` : "";
-      parts.push(
-        `${id}|${p.space ?? ""}|${p.space_name ?? ""}|${p.agent ?? ""}|${p.detail ?? ""}|` +
-          `${p.ended ? 1 : 0}|${p.ended_at ?? ""}|${p.updated_at ?? ""}|` +
-          `${p.isLiveAgent ? 1 : 0}|${p.status ?? ""}|${p.since ?? ""}|` +
-          `${prog}|${p.ownPane ?? ""}|${p.waitingCount ?? 0}|${p.answersHash ?? ""}|` +
-          `${p.sourceHash ?? ""}|${p.errorText ?? ""}|${p.changedStatements?.size ?? 0}|` +
-          `${p.isQueryLoading ? 1 : 0}`
-      );
-    }
-    return parts.join("\n");
+  markSyncDirty() {
+    this.syncDirty = true;
   }
 
-  notifyIfChanged() {
-    const digest = this.viewStateDigest();
-    if (digest !== this.lastSyncedDigest) {
-      this.lastSyncedDigest = digest;
+  flushSyncNotify() {
+    if (this.syncDirty) {
+      this.syncDirty = false;
       this.notifyAll();
     }
   }
 
   notifyAll() {
-    this.lastSyncedDigest = this.viewStateDigest();
+    this.syncDirty = false;
     this.version += 1;
     const v = this.version;
     for (const resolve of [...this.waiters]) {
@@ -762,20 +813,44 @@ class DashboardCoordinator {
     let queued = false;
     let curSource = source;
     let liveCommands = { commands: [], hasPolling: false };
+    let lastSig = null;
 
     const applyTree = (out) => {
       const tree = out?.tree ?? out;
       const p = this.pages.get(pageId);
       if (!p || !tree) return;
-      liveCommands = describePageCommands(p.parsed?.queryStatements, out?.view, this.config, rtUi.evaluate);
+      const nextLiveCommands = describePageCommands(
+        p.parsed?.queryStatements,
+        out?.view,
+        this.config,
+        rtUi.evaluate
+      );
+      // Background refreshes flip lang-core's `__openui_loading` on and off even
+      // when the result is identical; only initial (never-fetched) loads count as
+      // loading so an unchanged repeating query causes zero redraws.
+      const snap = out?.view?.queryManager?.getSnapshot?.();
+      const nextIsLoading =
+        snap && Array.isArray(snap.__openui_loading)
+          ? snap.__openui_loading.some((id) => !(snap.__openui_refetching ?? []).includes(id))
+          : Boolean(tree.isQueryLoading);
+      const nextErrors = Array.isArray(tree.queryErrors) ? tree.queryErrors : [];
+      let sig = null;
+      try {
+        sig = JSON.stringify([tree.root ?? null, nextIsLoading, nextErrors, nextLiveCommands]);
+      } catch {}
+      if (sig !== null && sig === lastSig && (!tree.root || p.evaluatedRoot != null)) {
+        return;
+      }
+      lastSig = sig;
+      liveCommands = nextLiveCommands;
       if (tree.root) {
         p.evaluatedRoot = tree.root;
         p.analysis = analyzeControls(tree.root, p.source);
         p.liveControls = p.analysis.controls.filter((c) => !p.sentMap.has(c.key));
         p.waitingCount = p.ended ? 0 : p.liveControls.length;
       }
-      p.isQueryLoading = Boolean(tree.isQueryLoading);
-      p.queryErrors = Array.isArray(tree.queryErrors) ? tree.queryErrors : [];
+      p.isQueryLoading = nextIsLoading;
+      p.queryErrors = nextErrors;
       this.notifyAll();
     };
 
@@ -803,6 +878,7 @@ class DashboardCoordinator {
       },
       rerender(nextSource) {
         curSource = nextSource;
+        lastSig = null;
         const tree = runtime.render(curSource, false);
         runtime.commit();
         applyTree(tree);
@@ -844,33 +920,42 @@ class DashboardCoordinator {
   }
 
   // Single-subprocess POSIX sh probe for local or remote pages root: lists page
-  // folders, waiting patches, and checksums all state files in one `cksum` call
-  // (avoiding per-page `ls` and per-file forks). cksum runs from inside the root on
-  // `<dir>/<file>` paths, so its output parses without matching the root string.
-  // Returns null on error, or { root, dirs }.
+  // folders, waiting patches, and checksums all state files in one `cksum` call.
+  // The probe may ONLY prove "unchanged" so unchanged pages can skip file reads.
+  // Any non-zero exit, missing completion marker, failed/missing/ambiguous
+  // checksum, or omitted page falls back to authoritative per-page reads.
   async probePages(machine = null, localRoot = null) {
     const script =
       (localRoot != null
         ? 'root="$1"; '
         : 'root="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/pages"; ') +
       'printf "R\\t%s\\n" "$root"; ' +
-      '[ -d "$root" ] || { printf "__NO_DIR__\\n"; exit 0; }; ' +
-      'cd "$root" || exit 1; ' +
+      '[ -d "$root" ] || { printf "__NO_DIR__\\n__DONE__\\t0\\n"; exit 0; }; ' +
+      'cd -- "$root" || exit 1; ' +
       'found=0; ' +
       'for d in *; do ' +
-      '[ -d "$d" ] || continue; ' +
+      '[ -d "./$d" ] || continue; ' +
+      'case "$d" in *\'\n\'*) continue ;; esac; ' +
       'printf "D\\t%s\\n" "$d"; ' +
-      'if [ -d "$d/patches" ]; then ' +
-      'for p in "$d/patches"/*.oui; do if [ -f "$p" ]; then printf "P\\t%s\\n" "${p##*/}"; fi; done; ' +
+      'if [ -d "./$d/patches" ]; then ' +
+      'for p in "./$d/patches"/*.oui; do ' +
+      '[ -f "$p" ] || continue; ' +
+      'b="${p##*/}"; ' +
+      'case "$b" in *\'\n\'*) continue ;; esac; ' +
+      'printf "P\\t%s\\n" "$b"; ' +
+      'done; ' +
       'fi; ' +
       'for f in meta.json page.oui error.txt answers.jsonl; do ' +
-      'if [ -f "$d/$f" ]; then ' +
-      'if [ "$found" -eq 0 ]; then set -- "$d/$f"; found=1; else set -- "$@" "$d/$f"; fi; ' +
+      'if [ -f "./$d/$f" ]; then ' +
+      'printf "F\\t%s\\n" "$f"; ' +
+      'if [ "$found" -eq 0 ]; then set -- "./$d/$f"; found=1; else set -- "$@" "./$d/$f"; fi; ' +
       'fi; ' +
       'done; ' +
       'done; ' +
       'printf "__CKSUM__\\n"; ' +
-      '[ "$found" -eq 1 ] && cksum "$@" 2>/dev/null || true';
+      'rc=0; ' +
+      'if [ "$found" -eq 1 ]; then cksum "$@" 2>/dev/null || rc=$?; fi; ' +
+      'printf "__DONE__\\t%d\\n" "$rc"';
     try {
       const args = localRoot != null ? ["-c", script, "sh", localRoot] : ["-c", script];
       const res = await exec("sh", args, { on: machine ?? null, timeout: 8000 });
@@ -878,49 +963,96 @@ class DashboardCoordinator {
       let root = localRoot != null ? localRoot : (this.remotePagesRoots.get(machine) ?? null);
       const dirs = new Map();
       let cur = null;
+      let sawNoDir = false;
       let inCksum = false;
-      for (const line of res.stdout.split("\n")) {
-        if (!line || line === "__NO_DIR__") continue;
+      let doneCode = null;
+      for (const rawLine of res.stdout.split("\n")) {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!line) continue;
+        if (line.startsWith("__DONE__\t")) {
+          const parsed = Number(line.slice("__DONE__\t".length));
+          doneCode = Number.isInteger(parsed) ? parsed : -1;
+          break;
+        }
+        if (line === "__NO_DIR__") {
+          sawNoDir = true;
+          continue;
+        }
         if (line === "__CKSUM__") {
           inCksum = true;
+          cur = null;
           continue;
         }
         if (inCksum) {
-          // "<crc> <size> <dir>/<file>" (GNU, BSD/macOS and BusyBox cksum agree)
-          const m = /^(\S+)\s+(\S+)\s+(.+)\/([^/]+)$/.exec(line);
-          const info = m ? dirs.get(m[3]) : null;
-          if (info) {
-            info.files.add(m[4]);
-            info.fpParts.push(`${m[4]}:${m[1]} ${m[2]}`);
+          // "<crc> <size> ./<dir>/<file>" (GNU, BSD/macOS and BusyBox cksum agree)
+          const m = /^(\d+)\s+(\d+)\s+\.\/(.+)\/([^/]+)$/.exec(line);
+          if (!m) return null;
+          const info = dirs.get(m[3]);
+          if (!info) return null;
+          const fname = m[4];
+          if (!info.expectedFiles.has(fname) || info.cksumFiles.has(fname)) {
+            info.clean = false;
+            continue;
           }
+          info.cksumFiles.add(fname);
+          info.fpParts.push(`${fname}:${m[1]} ${m[2]}`);
           continue;
         }
         if (line.startsWith("R\t")) {
-          const r = line.slice(2).trim();
+          const r = line.slice(2);
           if (r) {
             root = r;
             if (machine) this.remotePagesRoots.set(machine, r);
           }
         } else if (line.startsWith("D\t")) {
-          const name = line.slice(2).trim();
+          const name = line.slice(2);
           if (isSafeName(name)) {
-            cur = { files: new Set(), fpParts: [], patches: [] };
-            dirs.set(name, cur);
+            if (dirs.has(name)) {
+              dirs.get(name).clean = false;
+              cur = null;
+            } else {
+              cur = {
+                expectedFiles: new Set(),
+                cksumFiles: new Set(),
+                fpParts: [],
+                patches: [],
+                clean: true,
+              };
+              dirs.set(name, cur);
+            }
           } else {
             cur = null;
           }
+        } else if (cur && line.startsWith("F\t")) {
+          cur.expectedFiles.add(line.slice(2));
         } else if (cur && line.startsWith("P\t")) {
-          const pname = line.slice(2).trim();
+          const pname = line.slice(2);
           if (pname.endsWith(".oui") && isSafeName(pname)) {
             cur.patches.push(pname);
+          } else {
+            cur.clean = false;
           }
         }
       }
-      if (!root) return null;
+      if (!root || doneCode !== 0 || (!sawNoDir && !inCksum)) return null;
       for (const info of dirs.values()) {
+        if (info.expectedFiles.size !== info.cksumFiles.size) {
+          info.clean = false;
+        } else {
+          for (const f of info.expectedFiles) {
+            if (!info.cksumFiles.has(f)) {
+              info.clean = false;
+              break;
+            }
+          }
+        }
         info.patches.sort();
-        info.fpParts.sort();
-        info.fingerprint = info.fpParts.join("\n");
+        if (info.clean) {
+          info.fpParts.sort();
+          info.fingerprint = info.fpParts.join("\n");
+        } else {
+          info.fingerprint = null;
+        }
       }
       return { root, dirs };
     } catch {
@@ -928,20 +1060,88 @@ class DashboardCoordinator {
     }
   }
 
-  async syncProbedPages(probe, liveTerms, cx, machine, io) {
+  sameProgram(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      (a.key ?? null) === (b.key ?? null) &&
+      (a.name ?? null) === (b.name ?? null) &&
+      (a.icon ?? null) === (b.icon ?? null) &&
+      Boolean(a.tint) === Boolean(b.tint)
+    );
+  }
+
+  // Update live-terminal fields on an unchanged page; returns true if anything a
+  // view renders changed.
+  applyLiveFields(page, live) {
+    const nextDetail = live?.detail ?? page.detail ?? null;
+    const nextIsLive = Boolean(live?.isLiveAgent);
+    const nextStatus = live?.status ?? null;
+    const nextSince = live?.since ?? null;
+    const nextProgram = live?.program ?? page.program ?? null;
+    const nextOwnPane = live?.ownPane ?? null;
+    const nextWaiting = page.ended ? 0 : page.liveControls.length;
+
+    const changed =
+      page.detail !== nextDetail ||
+      page.isLiveAgent !== nextIsLive ||
+      page.status !== nextStatus ||
+      page.since !== nextSince ||
+      !this.sameProgram(page.program, nextProgram) ||
+      page.ownPane !== nextOwnPane ||
+      page.waitingCount !== nextWaiting;
+
+    page.detail = nextDetail;
+    page.isLiveAgent = nextIsLive;
+    page.status = nextStatus;
+    page.since = nextSince;
+    page.program = nextProgram;
+    page.ownPane = nextOwnPane;
+    page.cwd = live?.cwd ?? page.cwd ?? null;
+    page.waitingCount = nextWaiting;
+    return changed;
+  }
+
+  removePage(pageId) {
+    this.disposeRuntime(pageId);
+    this.pageFingerprints.delete(pageId);
+    if (this.pages.delete(pageId)) {
+      this.markSyncDirty();
+    }
+  }
+
+  async syncMachinePages(machine, localRoot, liveTerms, cx, io) {
+    const probe = await this.probePages(machine, localRoot);
+    let root;
+    let dirNames;
+    if (probe) {
+      root = probe.root;
+      dirNames = [...probe.dirs.keys()];
+    } else {
+      root = localRoot ?? this.remotePagesRoots.get(machine) ?? null;
+      if (!root) return false;
+      const listed = await io.readdir(root);
+      if (!listed) return false;
+      dirNames = listed.filter(isSafeName);
+    }
+
     const present = new Set();
 
-    for (const [dirName, info] of probe.dirs) {
+    for (const dirName of dirNames) {
       const pageId = machine ? `${machine}/${dirName}` : dirName;
       present.add(pageId);
+      const info = probe?.dirs.get(dirName) ?? null;
       const existing = this.pages.get(pageId);
       const { subName, terminalAddr } = parsePageId(pageId);
       const live = liveTerms.get(terminalAddr) ?? null;
 
-      // Fast path: unchanged files on disk, no pending patches, and no meta.json
-      // fields need updating -> refresh live terminal fields in memory (0 file reads).
+      // Fast path: probe completed cleanly, this folder's checksums are complete
+      // and unchanged since the last full read, no waiting patches, and no
+      // meta.json fields need updating -> refresh live fields in memory (0 reads).
       if (
         existing &&
+        info?.clean &&
+        info.fingerprint != null &&
         info.patches.length === 0 &&
         this.pageFingerprints.get(pageId) === info.fingerprint
       ) {
@@ -964,19 +1164,19 @@ class DashboardCoordinator {
           reusedId = liveStarted != null && liveStarted !== existing.started;
         }
         if (!endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
-          existing.detail = live?.detail ?? existing.detail ?? null;
-          existing.isLiveAgent = Boolean(live?.isLiveAgent);
-          existing.status = live?.status ?? null;
-          existing.since = live?.since ?? null;
-          existing.program = live?.program ?? existing.program ?? null;
-          existing.ownPane = live?.ownPane ?? null;
-          existing.cwd = live?.cwd ?? existing.cwd ?? null;
-          existing.waitingCount = existing.ended ? 0 : existing.liveControls.length;
+          if (this.applyLiveFields(existing, live)) {
+            this.markSyncDirty();
+          }
           if (existing.changedStatements?.size > 0) {
             const nowMs = Date.now();
+            let expiredAny = false;
             for (const [sid, exp] of existing.changedStatements) {
-              if (exp <= nowMs) existing.changedStatements.delete(sid);
+              if (exp <= nowMs) {
+                existing.changedStatements.delete(sid);
+                expiredAny = true;
+              }
             }
+            if (expiredAny) this.markSyncDirty();
           }
           this.ensurePageRuntime(pageId, existing.source, existing.parsed, existing.ended);
           continue;
@@ -984,16 +1184,10 @@ class DashboardCoordinator {
       }
 
       try {
-        const wroteDisk = await this.syncPageFolder(
-          pageId,
-          liveTerms,
-          cx,
-          machine,
-          probe.root,
-          io,
-          info
-        );
-        if (!wroteDisk) {
+        const outcome = await this.syncPageFolder(pageId, liveTerms, cx, machine, root, io);
+        if (outcome.deleted) {
+          this.removePage(pageId);
+        } else if (!outcome.wroteDisk && info?.clean && info.fingerprint != null) {
           this.pageFingerprints.set(pageId, info.fingerprint);
         } else {
           this.pageFingerprints.delete(pageId);
@@ -1004,13 +1198,26 @@ class DashboardCoordinator {
       }
     }
 
-    return present;
-  }
+    // Never delete a page on probe output alone: verify directly on disk that
+    // the folder is gone before removing it from `this.pages`.
+    for (const [id, page] of [...this.pages.entries()]) {
+      const m = page.machine ?? parsePageId(id).machine;
+      if (m !== (machine ?? null) || present.has(id)) continue;
+      try {
+        const dirInfo = await io.inspectPageDir(page.pageDir);
+        if (!dirInfo.exists) {
+          this.removePage(id);
+        } else {
+          const outcome = await this.syncPageFolder(id, liveTerms, cx, machine, root, io, dirInfo);
+          if (outcome.deleted) this.removePage(id);
+          else this.pageFingerprints.delete(id);
+        }
+      } catch {
+        // Transient error: leave the page in memory and retry on the next sync.
+      }
+    }
 
-  async syncRemoteMachine(machine, liveTerms, cx) {
-    const probe = await this.probePages(machine);
-    if (!probe) return null; // unreachable; preserve existing in-memory pages
-    return this.syncProbedPages(probe, liveTerms, cx, machine, makeIo(machine));
+    return true;
   }
 
   async syncOnce(cx) {
@@ -1036,18 +1243,7 @@ class DashboardCoordinator {
 
       // Scan local machine first so local watchFolder updates are never blocked
       // by slow or timing-out remote machines.
-      const localProbe = await this.probePages(null, root);
-      if (localProbe) {
-        const presentLocal = await this.syncProbedPages(localProbe, liveTerms, cx, null, LOCAL_IO);
-        // Remove deleted local folders right away
-        for (const [id, page] of [...this.pages.entries()]) {
-          if (page.machine == null && !presentLocal.has(id)) {
-            this.disposeRuntime(id);
-            this.pages.delete(id);
-            this.pageFingerprints.delete(id);
-          }
-        }
-      }
+      await this.syncMachinePages(null, root, liveTerms, cx, LOCAL_IO);
 
       // Collect available remote machines
       const remoteMachines = [];
@@ -1072,32 +1268,15 @@ class DashboardCoordinator {
 
       if (shouldPollRemotes) {
         // Notify local changes immediately before awaiting remote RPCs
-        this.notifyIfChanged();
-        const results = await Promise.allSettled(
-          remoteMachines.map(async (m) => [m, await this.syncRemoteMachine(m, liveTerms, cx)])
+        this.flushSyncNotify();
+        await Promise.allSettled(
+          remoteMachines.map((m) => this.syncMachinePages(m, null, liveTerms, cx, makeIo(m)))
         );
         this.hasSyncedRemotes = true;
-        const presentByMachine = new Map();
-        for (const r of results) {
-          if (r.status === "fulfilled" && r.value[1] != null) {
-            presentByMachine.set(r.value[0], r.value[1]);
-          }
-        }
-        // Remove deleted remote folders only for machines that probed cleanly
-        for (const [id, page] of [...this.pages.entries()]) {
-          const m = page.machine ?? parsePageId(id).machine;
-          if (m == null) continue;
-          const present = presentByMachine.get(m);
-          if (present && !present.has(id)) {
-            this.disposeRuntime(id);
-            this.pages.delete(id);
-            this.pageFingerprints.delete(id);
-          }
-        }
       }
 
       await this.cleanupSpacesAndEnded();
-      this.notifyIfChanged();
+      this.flushSyncNotify();
     } finally {
       this.syncInFlight = false;
       if (this.syncQueued) {
@@ -1107,19 +1286,25 @@ class DashboardCoordinator {
     }
   }
 
-  // `probeInfo` is this folder's entry from `probePages`: which state files exist and
-  // which patches wait.
-  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, probeInfo) {
+  // Authoritative full per-page read: inspects the folder directly on disk,
+  // reads existing files strictly (a failed read aborts instead of pretending
+  // the file is absent), applies waiting patches, and updates `this.pages`.
+  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir = null) {
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
     const dir = `${baseRoot}/${dirName}`;
-    const hasFile = (name) => probeInfo.files.has(name);
+    const dirInfo = inspectedDir ?? (await io.inspectPageDir(dir));
+    if (!dirInfo.exists) {
+      return { deleted: true, wroteDisk: false };
+    }
+    const hasFile = (name) => dirInfo.files.has(name);
 
-    // Fetch existing files in parallel (single RTT for remote pages)
+    // Fetch existing files in parallel (single RTT for remote pages); throw on
+    // read error so a transient failure never looks like an empty/missing file.
     const [metaRaw, initialSourceRaw, initialErrorRaw, answersRaw] = await Promise.all([
-      hasFile("meta.json") ? io.readText(`${dir}/meta.json`) : Promise.resolve(null),
-      hasFile("page.oui") ? io.readText(`${dir}/page.oui`) : Promise.resolve(null),
-      hasFile("error.txt") ? io.readText(`${dir}/error.txt`) : Promise.resolve(null),
-      hasFile("answers.jsonl") ? io.readText(`${dir}/answers.jsonl`) : Promise.resolve(null),
+      hasFile("meta.json") ? io.readTextStrict(`${dir}/meta.json`) : Promise.resolve(null),
+      hasFile("page.oui") ? io.readTextStrict(`${dir}/page.oui`) : Promise.resolve(null),
+      hasFile("error.txt") ? io.readTextStrict(`${dir}/error.txt`) : Promise.resolve(null),
+      hasFile("answers.jsonl") ? io.readTextStrict(`${dir}/answers.jsonl`) : Promise.resolve(null),
     ]);
 
     let meta = null;
@@ -1144,11 +1329,9 @@ class DashboardCoordinator {
         meta.ended_at = meta.ended_at ?? Date.now();
         await io.writeText(`${dir}/meta.json`, JSON.stringify(meta, null, 2));
         await io.rename(dir, `${baseRoot}/${archivedDir}`);
-        this.disposeRuntime(pageId);
         if (this.isQueryPaused(pageId)) this.setQueryPaused(pageId, false);
-        this.pages.delete(pageId);
-        this.pageFingerprints.delete(pageId);
-        return true;
+        this.removePage(pageId);
+        return { deleted: false, wroteDisk: true };
       }
     }
 
@@ -1219,7 +1402,7 @@ class DashboardCoordinator {
     // Apply any waiting patches in filename order via shared core.js
     let currentSource = initialSourceRaw ?? "";
     let errorText = initialErrorRaw ?? null;
-    const patchFiles = probeInfo.patches;
+    const patchFiles = dirInfo.patches;
 
     const patchRes =
       patchFiles.length > 0
@@ -1371,10 +1554,6 @@ class DashboardCoordinator {
       ownPane: live?.ownPane ?? null,
       cwd: live?.cwd ?? existingState?.cwd ?? null,
       source: currentSource,
-      sourceHash: sameSource && existingState?.sourceHash
-        ? existingState.sourceHash
-        : `${currentSource.length}:${fnv1a(currentSource)}`,
-      answersHash: `${(answersRaw ?? "").length}:${fnv1a(answersRaw ?? "")}`,
       parsed,
       evaluatedRoot:
         existingState && existingState.source === currentSource
@@ -1397,8 +1576,9 @@ class DashboardCoordinator {
       lastSendError: existingState?.lastSendError ?? null,
     });
 
+    this.markSyncDirty();
     this.ensurePageRuntime(pageId, currentSource, parsed, isEnded);
-    return metaDirty || appliedAny || patchRes.rejectedAny;
+    return { deleted: false, wroteDisk: metaDirty || appliedAny || patchRes.rejectedAny };
   }
 
   async appendAnswers(pageId, entries) {

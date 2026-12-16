@@ -734,32 +734,16 @@ function showXLabel(i, n, compact) {
   return i % step === 0 && n - 1 - i > step / 2;
 }
 
-const CHART_RENDER_TYPES = new Set([
-  "SingleStackedBarChart",
-  "PieChart",
-  "RadialChart",
-  "BarChart",
-  "HorizontalBarChart",
-  "LineChart",
-  "AreaChart",
-  "RadarChart",
-  "ScatterChart",
-]);
-const CHART_DATA_TYPES = new Set(["Series", "Slice", "Point", "ScatterSeries"]);
-
 export function renderChartNode(node, keyId, _activeFormKey, ctx) {
-  const typeName = node.typeName;
-  if (CHART_DATA_TYPES.has(typeName)) return div();
-  if (!CHART_RENDER_TYPES.has(typeName)) return null;
   const { t, canvasBg, popoverBg, interactive, compact, getUiState, setUiState, focusable } = ctx;
   const sel = interactive && !compact;
   const p = node.props ?? {};
-  const palette = chartPalette(t);
 
-  switch (typeName) {
+  switch (node.typeName) {
     case "SingleStackedBarChart": {
       const slices = normalizeSlices(p.labels, p.values);
       if (slices.length === 0 || slices.every((s) => s.value <= 0)) return div();
+      const palette = chartPalette(t);
       const stateBase = chartStateBaseKey(keyId, node, slices.map((s) => s.label));
       const hiddenKey = `${stateBase}-hidden`;
       const hoverKey = `${stateBase}-hover`;
@@ -887,6 +871,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
     case "PieChart": {
       const slices = [...normalizeSlices(p.labels, p.values)].sort((a, b) => b.value - a.value);
       if (slices.length === 0 || slices.every((s) => s.value <= 0)) return div();
+      const palette = chartPalette(t);
       const isDonut = p.variant === "donut";
       const isSemi = p.appearance === "semiCircular";
       const stateBase = chartStateBaseKey(keyId, node, slices.map((s) => s.label));
@@ -1044,6 +1029,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
     case "RadialChart": {
       const slices = [...normalizeSlices(p.labels, p.values)].sort((a, b) => b.value - a.value);
       if (slices.length === 0 || slices.every((s) => s.value <= 0)) return div();
+      const palette = chartPalette(t);
       const stateBase = chartStateBaseKey(keyId, node, slices.map((s) => s.label));
       const hiddenKey = `${stateBase}-hidden`;
       const hoverKey = `${stateBase}-hover`;
@@ -1160,6 +1146,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
       const labels = Array.isArray(p.labels) ? p.labels : [];
       const seriesList = normalizeSeries(p.series, true);
       if (labels.length === 0 || seriesList.length === 0) return div();
+      const palette = chartPalette(t);
       const stateBase = chartStateBaseKey(keyId, node, seriesList.map((s) => s.category));
       const hiddenKey = `${stateBase}-hidden`;
       const hoverKey = `${stateBase}-hover`;
@@ -1427,6 +1414,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
       const labels = Array.isArray(p.labels) ? p.labels : [];
       const seriesList = normalizeSeries(p.series, false);
       if (labels.length === 0 || seriesList.length === 0) return div();
+      const palette = chartPalette(t);
       const stateBase = chartStateBaseKey(keyId, node, seriesList.map((s) => s.category));
       const hiddenKey = `${stateBase}-hidden`;
       const hoverKey = `${stateBase}-hover`;
@@ -1683,6 +1671,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
 
     case "LineChart":
     case "AreaChart": {
+      const palette = chartPalette(t);
       const isArea = node.typeName === "AreaChart";
       const variant = p.variant ?? "natural";
       const labels = Array.isArray(p.labels) ? p.labels : [];
@@ -1963,6 +1952,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
       const labels = Array.isArray(p.labels) ? p.labels : [];
       const seriesList = normalizeSeries(p.series, true);
       if (labels.length === 0 || seriesList.length === 0) return div();
+      const palette = chartPalette(t);
       const stateBase = chartStateBaseKey(keyId, node, seriesList.map((s) => s.category));
       const hiddenKey = `${stateBase}-hidden`;
       const hoverKey = `${stateBase}-hover`;
@@ -2154,6 +2144,7 @@ export function renderChartNode(node, keyId, _activeFormKey, ctx) {
     }
 
     case "ScatterChart": {
+      const palette = chartPalette(t);
       const datasets = (Array.isArray(p.datasets) ? p.datasets : []).map((ds) => {
         const dp = ds?.props ?? ds ?? {};
         const pts = (Array.isArray(dp.points) ? dp.points : []).map((pt) => {
