@@ -101,6 +101,157 @@ export function parentPageId(pageId) {
   return subName ? terminalAddr : null;
 }
 
+const SUMMARY_SKIP_TYPES = new Set([
+  "BarChart",
+  "LineChart",
+  "AreaChart",
+  "PieChart",
+  "RadialChart",
+  "RadarChart",
+  "ScatterChart",
+  "HorizontalBarChart",
+  "SingleStackedBarChart",
+  "Button",
+  "IconButton",
+  "Buttons",
+  "Tag",
+  "TagBlock",
+  "Icon",
+  "Image",
+  "ImageBlock",
+  "ImageGallery",
+  "MermaidDiagram",
+  "CodeBlock",
+  "Separator",
+  "Table",
+  "EditableTable",
+  "Form",
+  "FormControl",
+  "Input",
+  "TextArea",
+  "Select",
+  "RadioGroup",
+  "CheckBoxGroup",
+  "SwitchGroup",
+  "Slider",
+  "DatePicker",
+  "Query",
+  "Action",
+]);
+
+function cleanSummaryLine(val) {
+  if (typeof val !== "string") return "";
+  return val.replace(/\\n/g, "\n").replace(/\s+/g, " ").trim();
+}
+
+function splitSummaryLines(raw) {
+  if (typeof raw !== "string") return [];
+  return raw
+    .replace(/\\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+function stripMarkdownLine(line) {
+  return line
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^>\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function pairSummary(primary, secondary) {
+  const t = cleanSummaryLine(primary);
+  const s = cleanSummaryLine(secondary);
+  if (!t && !s) return null;
+  return { title: t || s, subtitle: t && s ? s : null };
+}
+
+// Derive a page's plain-text title and subtitle from its AST root:
+// the first CardHeader or InlineHeader, else the first visible text block.
+export function extractPageSummary(root) {
+  if (!root || typeof root !== "object") return { title: null, subtitle: null };
+  let fallback = null;
+  const seen = new WeakSet();
+
+  function walk(node) {
+    if (!node || typeof node !== "object") return null;
+    if (seen.has(node)) return null;
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = walk(item);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    if (node.type !== "element") {
+      for (const v of Object.values(node)) {
+        if (v && typeof v === "object") {
+          const hit = walk(v);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+
+    const p = node.props ?? {};
+    const typeName = node.typeName;
+
+    if (typeName === "CardHeader") {
+      const hit = pairSummary(p.title, p.subtitle);
+      if (hit) return hit;
+    } else if (typeName === "InlineHeader") {
+      const hit = pairSummary(p.heading, p.description);
+      if (hit) return hit;
+    }
+
+    if (typeName === "Modal" && p.open === false) return null;
+    if (SUMMARY_SKIP_TYPES.has(typeName)) return null;
+
+    if (!fallback) {
+      if (typeName === "Callout" || typeName === "TextCallout") {
+        fallback = pairSummary(p.title, p.description);
+      } else if (typeName === "TextContent") {
+        const lines = splitSummaryLines(p.text).map(cleanSummaryLine).filter(Boolean);
+        if (lines.length > 0) fallback = { title: lines[0], subtitle: lines[1] ?? null };
+      } else if (typeName === "MarkDownRenderer") {
+        const lines = splitSummaryLines(p.textMarkdown).map(stripMarkdownLine).filter(Boolean);
+        if (lines.length > 0) fallback = { title: lines[0], subtitle: lines[1] ?? null };
+      } else if (typeName === "Label") {
+        const t = cleanSummaryLine(p.text);
+        if (t) fallback = { title: t, subtitle: null };
+      } else if (typeName === "Text" || typeName === "BoldText") {
+        fallback = pairSummary(p.value, p.subtext);
+      } else if (typeName === "IconText" || typeName === "ListItem") {
+        fallback = pairSummary(p.title, p.subtitle);
+      } else if (typeName === "AccordionItem") {
+        const t = cleanSummaryLine(p.trigger);
+        if (t) fallback = { title: t, subtitle: null };
+      }
+    }
+
+    for (const key of ["children", "content", "items", "header", "metric"]) {
+      if (p[key] && typeof p[key] === "object") {
+        const hit = walk(p[key]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  return walk(root) ?? fallback ?? { title: null, subtitle: null };
+}
+
 const ACTION_BLOCK_TYPES = new Set([
   "ListItem",
   "OverviewCardBlock",

@@ -3,7 +3,7 @@ import { TextView } from "gpui-base";
 import { exec } from "herdr";
 import { COMPACT_TYPE, RADIUS, TYPE } from "./ui-tokens.js";
 
-export const GAP_PX = {
+const GAP_PX = {
   none: 0,
   xs: 6,
   s: 8,

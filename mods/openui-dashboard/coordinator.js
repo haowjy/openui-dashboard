@@ -25,6 +25,7 @@ import {
   analyzeControls,
   applyPatches,
   buildFormPayload,
+  extractPageSummary,
   fnv1a,
   formatAnswers,
   formatDuration,
@@ -760,7 +761,7 @@ class DashboardCoordinator {
     try {
       rt.close();
     } catch {}
-    // Keep evaluatedRoot for sidebar previews, but clear loading state since no
+    // Keep evaluatedRoot and summary for sidebar cards, but clear loading state since no
     // query can finish once the runtime is gone.
     const p = this.pages.get(pageId);
     if (p && p.isQueryLoading) {
@@ -845,6 +846,7 @@ class DashboardCoordinator {
       liveCommands = nextLiveCommands;
       if (tree.root) {
         p.evaluatedRoot = tree.root;
+        p.summary = extractPageSummary(tree.root);
         p.analysis = analyzeControls(tree.root, p.source);
         p.liveControls = p.analysis.controls.filter((c) => !p.sentMap.has(c.key));
         p.waitingCount = p.ended ? 0 : p.liveControls.length;
@@ -1533,6 +1535,14 @@ class DashboardCoordinator {
     const liveControls = analysis.controls.filter((c) => !sentMap.has(c.key));
     const isEnded = Boolean(meta.ended);
     const waitingCount = isEnded ? 0 : liveControls.length;
+    const nextEvaluatedRoot =
+      existingState && existingState.source === currentSource
+        ? existingState.evaluatedRoot ?? null
+        : null;
+    const summary =
+      !appliedAny && existingState && existingState.source === currentSource && existingState.summary
+        ? existingState.summary
+        : extractPageSummary(nextEvaluatedRoot ?? parsed?.root);
 
     this.pages.set(pageId, {
       pageId,
@@ -1555,10 +1565,8 @@ class DashboardCoordinator {
       cwd: live?.cwd ?? existingState?.cwd ?? null,
       source: currentSource,
       parsed,
-      evaluatedRoot:
-        existingState && existingState.source === currentSource
-          ? existingState.evaluatedRoot ?? null
-          : null,
+      evaluatedRoot: nextEvaluatedRoot,
+      summary,
       isQueryLoading: isEnded ? false : (existingState?.isQueryLoading ?? false),
       queryErrors: existingState?.queryErrors ?? [],
       analysis,

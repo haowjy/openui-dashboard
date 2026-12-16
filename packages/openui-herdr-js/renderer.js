@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { theme } from "herdr";
 import { COMPACT_TYPE, RADIUS, TYPE } from "./ui-tokens.js";
-import { GAP_PX, setRenderHooks } from "./render-shared.js";
+import { setRenderHooks } from "./render-shared.js";
 import { renderLayoutNode } from "./render-layout.js";
 import { renderContentNode } from "./render-content.js";
 import { renderCardNode } from "./render-cards.js";
@@ -16,86 +16,8 @@ const RENDERERS = [
   renderFormNode,
 ];
 
-// Lower bound (px) on a node's height when rendered with `compact: true`. `preview: true`
-// skips siblings only once these bounds fill the 36px clip, so an overestimate hides
-// something the preview used to show: a type not listed here may render small or empty
-// (a closed Modal, an Icon) and claims nothing.
-const PREVIEW_TALL_TYPES = new Set([
-  "BarChart",
-  "LineChart",
-  "AreaChart",
-  "PieChart",
-  "RadialChart",
-  "RadarChart",
-  "ScatterChart",
-  "Table",
-]);
-
-function estimateCompactMinHeight(node) {
-  const p = node.props ?? {};
-  switch (node.typeName) {
-    case "CardHeader":
-      if (p.title && p.subtitle) return 32;
-      return p.title || p.subtitle ? 16 : 0;
-    case "InlineHeader":
-      if (p.heading && p.description) return 32;
-      return p.heading || p.description ? 16 : 0;
-    case "Callout":
-    case "TextCallout":
-      return p.title && p.description ? 36 : 24;
-    case "Separator":
-      return 1;
-    case "Label":
-    case "Tag":
-    case "TagBlock":
-    case "Buttons":
-    case "Button":
-    case "IconButton":
-    case "TextContent":
-    case "MarkDownRenderer":
-    case "Text":
-    case "BoldText":
-    case "IconText":
-      return 16;
-    default:
-      return PREVIEW_TALL_TYPES.has(node.typeName) ? 36 : 0;
-  }
-}
-
-function trimPreviewNode(node, budgetPx = 36) {
-  if (!node || typeof node !== "object") return { node, height: 0 };
-  const typeName = node.typeName;
-  const p = node.props ?? {};
-  if (
-    (typeName === "Stack" || typeName === "Card") &&
-    p.direction !== "row" &&
-    Array.isArray(p.children) &&
-    p.children.length > 0
-  ) {
-    // Same gap as applyFlexProps with the compact default.
-    const gap = GAP_PX[p.gap ?? "xs"] ?? 12;
-    const kept = [];
-    let used = 0;
-    for (const child of p.children) {
-      if (!child || typeof child !== "object") continue;
-      const remaining = budgetPx - used - (kept.length > 0 ? gap : 0);
-      if (kept.length > 0 && remaining <= 0) break;
-      const sub = trimPreviewNode(child, Math.max(0, remaining));
-      if (kept.length > 0) used += gap;
-      kept.push(sub.node);
-      used += sub.height;
-      if (used >= budgetPx) break;
-    }
-    return {
-      node: kept.length === p.children.length ? node : { ...node, props: { ...p, children: kept } },
-      height: used,
-    };
-  }
-  return { node, height: typeName === "Stack" || typeName === "Card" ? 0 : estimateCompactMinHeight(node) };
-}
-
 export function renderOpenUI(page, opts = {}) {
-  const { interactive = true, compact = false, preview = false, idPrefix = "page", callbacks = {} } = opts;
+  const { interactive = true, compact = false, idPrefix = "page", callbacks = {} } = opts;
   const getUiState = (k, fb) => (callbacks.getUiState ? callbacks.getUiState(k, fb) : fb);
   const setUiState = (k, v) => callbacks.setUiState?.(k, v);
   const getFormField = (fk, fn, fb) =>
@@ -150,14 +72,13 @@ export function renderOpenUI(page, opts = {}) {
   const inputBorder = t.input || t.border;
   const popoverBg = t.popover || t.surface;
 
-  const rawRoot = page?.evaluatedRoot ?? page?.parsed?.root;
-  if (!rawRoot) {
+  const root = page?.evaluatedRoot ?? page?.parsed?.root;
+  if (!root) {
     return div()
       .text_size(compact ? COMPACT_TYPE.xs : TYPE.sm)
       .text_color(t.muted)
       .child("No content yet.");
   }
-  const root = preview ? trimPreviewNode(rawRoot, 36).node : rawRoot;
 
   const controlsDisabled = !interactive;
   const nowMs = Date.now();

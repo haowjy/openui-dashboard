@@ -1350,24 +1350,36 @@ export default class OpenUIDashboard extends View {
       })
       .child(header);
 
-    // Compact 1–2 line clipped preview aligned under the title
-    if (!page.ended && page.parsed?.root) {
+    // Plain-text title and subtitle aligned under the card header
+    const summary = page.summary;
+    if (!page.ended && (summary?.title || summary?.subtitle)) {
       card.child(
         div()
           .pl(21)
-          .max_h(36)
-          .overflow_hidden()
-          .opacity(0.85)
-          .child(
-            renderOpenUI(page, {
-              t,
-              interactive: false,
-              compact: true,
-              preview: true,
-              idPrefix: `preview-${page.pageId}`,
-              resolveImageSrc: (src) => coordinator.resolveImageSrc(page, src, this.renderCx),
-              resolveMermaid: (code) => coordinator.resolveMermaid(code, this.renderCx),
-            })
+          .min_w(0)
+          .flex()
+          .flex_col()
+          .gap(1)
+          .when(Boolean(summary.title), (el) =>
+            el.child(
+              div()
+                .min_w(0)
+                .truncate()
+                .text_size(TYPE.sm)
+                .font_medium()
+                .text_color(t.foreground)
+                .child(summary.title)
+            )
+          )
+          .when(Boolean(summary.subtitle), (el) =>
+            el.child(
+              div()
+                .min_w(0)
+                .truncate()
+                .text_size(TYPE.xs)
+                .text_color(t.muted)
+                .child(summary.subtitle)
+            )
           )
       );
     }
