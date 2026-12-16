@@ -30,7 +30,7 @@ Two workarounds were rejected:
 - Finding the page's tab through `spaces()` and `panes()` breaks on renamed tabs and on several splits of one page.
 - Detecting renders with periodic `cx.notify()` races frame timing.
 
-When a runtime is disposed, the page keeps its last evaluated tree, so the sidebar preview still shows it, and its loading flag is cleared.
+When a runtime is disposed, the page keeps its last evaluated tree and summary, so the sidebar card still shows it, and its loading flag is cleared.
 
 ## Pause
 

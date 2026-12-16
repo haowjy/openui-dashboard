@@ -20,6 +20,7 @@ import { createOpenUIHerdrLibrary } from "./openui-herdr-js/library.js";
 import {
   analyzeControls,
   extractButtonAction,
+  extractPageSummary,
   isSafeName,
   parentPageId,
   parseAnswersJsonl,
@@ -88,10 +89,10 @@ function makeParser() {
   return ui.createParser(library.toJSONSchema(), "Stack");
 }
 
-// First CardHeader's title (else folder name) and every @OpenUrl("dashboard://...")
+// Title from extractPageSummary (else folder name) and every @OpenUrl("dashboard://...")
 // link in the rendered AST, ignoring unreferenced statements and prose/code blocks.
 function titleAndLinks(root, fallback) {
-  let title = null;
+  const { title } = extractPageSummary(root);
   const links = new Set();
   const seen = new WeakSet();
 
@@ -104,10 +105,6 @@ function titleAndLinks(root, fallback) {
       return;
     }
     if (val.type === "element") {
-      if (title === null && val.typeName === "CardHeader") {
-        const t = String(val.props?.title ?? "").trim();
-        if (t) title = t;
-      }
       if (val.props?.action && typeof val.props.action === "object") {
         const act = extractButtonAction(val);
         if (act.kind === "open_url") {

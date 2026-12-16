@@ -67,7 +67,7 @@ export function renderOpenUI(page, opts = {}) {
       });
   }
 
-  const t = theme();
+  const t = opts.t ?? theme();
   const canvasBg = t.canvas || t.background;
   const inputBorder = t.input || t.border;
   const popoverBg = t.popover || t.surface;
