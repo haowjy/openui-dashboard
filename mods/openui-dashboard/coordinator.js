@@ -73,18 +73,6 @@ function makeIo(machine = null) {
         return null;
       }
     },
-    async readdir(dirPath) {
-      try {
-        const res = await exec("ls", ["-1", "--", dirPath], opts);
-        if (res.code === 0) {
-          return res.stdout
-            .split("\n")
-            .map((s) => s.trim())
-            .filter(Boolean);
-        }
-      } catch {}
-      return null;
-    },
     async writeText(filePath, text) {
       const script =
         'dir=$(dirname -- "$1") && mkdir -p -- "$dir" || exit 1; ' +
@@ -564,6 +552,9 @@ class DashboardCoordinator {
     });
   }
 
+  // Every page field a view draws that a sync can change. A sync redraws views only
+  // when this changes, so a new field shown from sync state must be added here, or it
+  // updates only on the next unrelated redraw (at most the 60 s age tick).
   viewStateDigest() {
     const parts = [];
     for (const [id, p] of this.pages) {
@@ -854,18 +845,21 @@ class DashboardCoordinator {
 
   // Single-subprocess POSIX sh probe for local or remote pages root: lists page
   // folders, waiting patches, and checksums all state files in one `cksum` call
-  // (avoiding per-page `ls` and per-file forks). Returns null on error, or { root, dirs }.
+  // (avoiding per-page `ls` and per-file forks). cksum runs from inside the root on
+  // `<dir>/<file>` paths, so its output parses without matching the root string.
+  // Returns null on error, or { root, dirs }.
   async probePages(machine = null, localRoot = null) {
     const script =
       (localRoot != null
-        ? 'root="${1%/}"; '
-        : 'root="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/pages"; root="${root%/}"; ') +
+        ? 'root="$1"; '
+        : 'root="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/pages"; ') +
       'printf "R\\t%s\\n" "$root"; ' +
       '[ -d "$root" ] || { printf "__NO_DIR__\\n"; exit 0; }; ' +
+      'cd "$root" || exit 1; ' +
       'found=0; ' +
-      'for d in "$root"/*; do ' +
+      'for d in *; do ' +
       '[ -d "$d" ] || continue; ' +
-      'printf "D\\t%s\\n" "${d##*/}"; ' +
+      'printf "D\\t%s\\n" "$d"; ' +
       'if [ -d "$d/patches" ]; then ' +
       'for p in "$d/patches"/*.oui; do if [ -f "$p" ]; then printf "P\\t%s\\n" "${p##*/}"; fi; done; ' +
       'fi; ' +
@@ -881,8 +875,7 @@ class DashboardCoordinator {
       const args = localRoot != null ? ["-c", script, "sh", localRoot] : ["-c", script];
       const res = await exec("sh", args, { on: machine ?? null, timeout: 8000 });
       if (res.code !== 0) return null;
-      let root =
-        localRoot != null ? localRoot.replace(/\/+$/, "") : (this.remotePagesRoots.get(machine) ?? null);
+      let root = localRoot != null ? localRoot : (this.remotePagesRoots.get(machine) ?? null);
       const dirs = new Map();
       let cur = null;
       let inCksum = false;
@@ -893,26 +886,17 @@ class DashboardCoordinator {
           continue;
         }
         if (inCksum) {
-          if (!root) continue;
-          const m = /^(\S+)\s+(\S+)\s+(.+)$/.exec(line);
-          if (!m) continue;
-          const prefix = `${root}/`;
-          const fullPath = m[3];
-          if (!fullPath.startsWith(prefix)) continue;
-          const rel = fullPath.slice(prefix.length);
-          const slash = rel.indexOf("/");
-          if (slash === -1) continue;
-          const dname = rel.slice(0, slash);
-          const fname = rel.slice(slash + 1);
-          const info = dirs.get(dname);
+          // "<crc> <size> <dir>/<file>" (GNU, BSD/macOS and BusyBox cksum agree)
+          const m = /^(\S+)\s+(\S+)\s+(.+)\/([^/]+)$/.exec(line);
+          const info = m ? dirs.get(m[3]) : null;
           if (info) {
-            info.files.add(fname);
-            info.fpParts.push(`${fname}:${m[1]} ${m[2]}`);
+            info.files.add(m[4]);
+            info.fpParts.push(`${m[4]}:${m[1]} ${m[2]}`);
           }
           continue;
         }
         if (line.startsWith("R\t")) {
-          const r = line.slice(2).trim().replace(/\/+$/, "");
+          const r = line.slice(2).trim();
           if (r) {
             root = r;
             if (machine) this.remotePagesRoots.set(machine, r);
@@ -1123,19 +1107,12 @@ class DashboardCoordinator {
     }
   }
 
-  async syncPageFolder(
-    pageId,
-    liveTerms,
-    cx,
-    machine = null,
-    root = null,
-    io = LOCAL_IO,
-    probeInfo = null
-  ) {
+  // `probeInfo` is this folder's entry from `probePages`: which state files exist and
+  // which patches wait.
+  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, probeInfo) {
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
-    const baseRoot = root ?? this.pagesRoot();
     const dir = `${baseRoot}/${dirName}`;
-    const hasFile = (name) => !probeInfo || probeInfo.files.has(name);
+    const hasFile = (name) => probeInfo.files.has(name);
 
     // Fetch existing files in parallel (single RTT for remote pages)
     const [metaRaw, initialSourceRaw, initialErrorRaw, answersRaw] = await Promise.all([
@@ -1242,11 +1219,7 @@ class DashboardCoordinator {
     // Apply any waiting patches in filename order via shared core.js
     let currentSource = initialSourceRaw ?? "";
     let errorText = initialErrorRaw ?? null;
-    const patchFiles = probeInfo
-      ? probeInfo.patches
-      : ((await io.readdir(`${dir}/patches`)) ?? [])
-          .filter((f) => f.endsWith(".oui") && isSafeName(f))
-          .sort();
+    const patchFiles = probeInfo.patches;
 
     const patchRes =
       patchFiles.length > 0

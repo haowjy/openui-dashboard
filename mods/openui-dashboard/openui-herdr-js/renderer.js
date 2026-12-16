@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { theme } from "herdr";
 import { COMPACT_TYPE, RADIUS, TYPE } from "./ui-tokens.js";
-import { setRenderHooks } from "./render-shared.js";
+import { GAP_PX, setRenderHooks } from "./render-shared.js";
 import { renderLayoutNode } from "./render-layout.js";
 import { renderContentNode } from "./render-content.js";
 import { renderCardNode } from "./render-cards.js";
@@ -16,12 +16,22 @@ const RENDERERS = [
   renderFormNode,
 ];
 
-const PREVIEW_GAP_PX = 4;
+// Lower bound (px) on a node's height when rendered with `compact: true`. `preview: true`
+// skips siblings only once these bounds fill the 36px clip, so an overestimate hides
+// something the preview used to show: a type not listed here may render small or empty
+// (a closed Modal, an Icon) and claims nothing.
+const PREVIEW_TALL_TYPES = new Set([
+  "BarChart",
+  "LineChart",
+  "AreaChart",
+  "PieChart",
+  "RadialChart",
+  "RadarChart",
+  "ScatterChart",
+  "Table",
+]);
 
-// Conservative minimum height (px) of a node rendered with `compact: true`.
-// Used by `preview: true` to skip siblings guaranteed to sit below the 36px clip.
 function estimateCompactMinHeight(node) {
-  if (!node || typeof node !== "object") return 0;
   const p = node.props ?? {};
   switch (node.typeName) {
     case "CardHeader":
@@ -34,7 +44,7 @@ function estimateCompactMinHeight(node) {
     case "TextCallout":
       return p.title && p.description ? 36 : 24;
     case "Separator":
-      return 4;
+      return 1;
     case "Label":
     case "Tag":
     case "TagBlock":
@@ -47,11 +57,8 @@ function estimateCompactMinHeight(node) {
     case "BoldText":
     case "IconText":
       return 16;
-    case "Stack":
-    case "Card":
-      return 0;
     default:
-      return 36;
+      return PREVIEW_TALL_TYPES.has(node.typeName) ? 36 : 0;
   }
 }
 
@@ -65,15 +72,16 @@ function trimPreviewNode(node, budgetPx = 36) {
     Array.isArray(p.children) &&
     p.children.length > 0
   ) {
+    // Same gap as applyFlexProps with the compact default.
+    const gap = GAP_PX[p.gap ?? "xs"] ?? 12;
     const kept = [];
     let used = 0;
     for (const child of p.children) {
       if (!child || typeof child !== "object") continue;
-      const remaining = budgetPx - used - (kept.length > 0 ? PREVIEW_GAP_PX : 0);
+      const remaining = budgetPx - used - (kept.length > 0 ? gap : 0);
       if (kept.length > 0 && remaining <= 0) break;
       const sub = trimPreviewNode(child, Math.max(0, remaining));
-      if (!sub.node) continue;
-      if (kept.length > 0) used += PREVIEW_GAP_PX;
+      if (kept.length > 0) used += gap;
       kept.push(sub.node);
       used += sub.height;
       if (used >= budgetPx) break;
@@ -83,7 +91,7 @@ function trimPreviewNode(node, budgetPx = 36) {
       height: used,
     };
   }
-  return { node, height: estimateCompactMinHeight(node) };
+  return { node, height: typeName === "Stack" || typeName === "Card" ? 0 : estimateCompactMinHeight(node) };
 }
 
 export function renderOpenUI(page, opts = {}) {
