@@ -951,14 +951,12 @@ class DashboardCoordinator {
     return makeIo(machine, () => this.ownerCx);
   }
 
-  isCurrentSync(gen) {
-    return this.activeSyncGen === gen;
-  }
-
-  touchSync(gen) {
-    if (this.activeSyncGen === gen) {
-      this.syncActivityAt = Date.now();
-    }
+  // Whether sync `gen` is still the active one; a check that passes counts as
+  // progress, so a sync only goes stale when one await hangs past SYNC_STALE_MS.
+  syncAlive(gen) {
+    if (this.activeSyncGen !== gen) return false;
+    this.syncActivityAt = Date.now();
+    return true;
   }
 
   isSyncInFlight() {
@@ -1189,15 +1187,11 @@ class DashboardCoordinator {
     }
   }
 
-  async syncMachinePages(machine, localRoot, liveTerms, cx, io, gen = null) {
-    const isCurrent = () => gen == null || this.isCurrentSync(gen);
-    const touch = () => {
-      if (gen != null) this.touchSync(gen);
-    };
+  async syncMachinePages(machine, localRoot, liveTerms, cx, io, gen) {
+    const isCurrent = () => this.syncAlive(gen);
 
     const probe = await this.probePages(machine, localRoot);
     if (!isCurrent()) return false;
-    touch();
     let root;
     let dirNames;
     if (probe) {
@@ -1208,7 +1202,6 @@ class DashboardCoordinator {
       if (!root) return false;
       const listed = await io.readdir(root);
       if (!isCurrent()) return false;
-      touch();
       if (!listed) return false;
       dirNames = listed.filter(isSafeName);
     }
@@ -1217,7 +1210,6 @@ class DashboardCoordinator {
 
     for (const dirName of dirNames) {
       if (!isCurrent()) return false;
-      touch();
       const pageId = machine ? `${machine}/${dirName}` : dirName;
       present.add(pageId);
       const info = probe?.dirs.get(dirName) ?? null;
@@ -1295,7 +1287,6 @@ class DashboardCoordinator {
     // the folder is gone before removing it from `this.pages`.
     for (const [id, page] of [...this.pages.entries()]) {
       if (!isCurrent()) return false;
-      touch();
       const m = page.machine ?? parsePageId(id).machine;
       if (m !== (machine ?? null) || present.has(id)) continue;
       try {
@@ -1328,14 +1319,13 @@ class DashboardCoordinator {
     this.syncActivityAt = Date.now();
     try {
       await this.ensureConfig();
-      if (!this.isCurrentSync(gen)) return;
-      this.touchSync(gen);
+      if (!this.syncAlive(gen)) return;
 
       const root = this.pagesRoot();
       try {
         await fs.mkdir(root, { recursive: true });
       } catch {}
-      if (!this.isCurrentSync(gen)) return;
+      if (!this.syncAlive(gen)) return;
 
       this.prunePagePanes();
       const liveTerms = resolveLiveTerminals();
@@ -1347,10 +1337,8 @@ class DashboardCoordinator {
 
       // Scan local machine first so local watchFolder updates are never blocked
       // by slow or timing-out remote machines.
-      this.touchSync(gen);
       await this.syncMachinePages(null, root, liveTerms, cx, LOCAL_IO, gen);
-      if (!this.isCurrentSync(gen)) return;
-      this.touchSync(gen);
+      if (!this.syncAlive(gen)) return;
 
       // Collect available remote machines
       const remoteMachines = [];
@@ -1379,13 +1367,12 @@ class DashboardCoordinator {
         await Promise.allSettled(
           remoteMachines.map((m) => this.syncMachinePages(m, null, liveTerms, cx, this.makeIo(m), gen))
         );
-        if (!this.isCurrentSync(gen)) return;
-        this.touchSync(gen);
+        if (!this.syncAlive(gen)) return;
         this.hasSyncedRemotes = true;
       }
 
       await this.cleanupSpacesAndEnded(gen);
-      if (!this.isCurrentSync(gen)) return;
+      if (!this.syncAlive(gen)) return;
       this.flushSyncNotify();
     } finally {
       if (this.activeSyncGen === gen) {
@@ -1404,8 +1391,8 @@ class DashboardCoordinator {
   // Authoritative full per-page read: inspects the folder directly on disk,
   // reads existing files strictly (a failed read aborts instead of pretending
   // the file is absent), applies waiting patches, and updates `this.pages`.
-  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir = null, gen = null) {
-    const isCurrent = () => gen == null || this.isCurrentSync(gen);
+  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
+    const isCurrent = () => this.syncAlive(gen);
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
     const dir = `${baseRoot}/${dirName}`;
     const dirInfo = inspectedDir ?? (await io.inspectPageDir(dir));
@@ -1447,6 +1434,7 @@ class DashboardCoordinator {
         meta.ended = true;
         meta.ended_at = meta.ended_at ?? Date.now();
         await io.writeText(`${dir}/meta.json`, JSON.stringify(meta, null, 2));
+        if (!isCurrent()) return { deleted: false, wroteDisk: true };
         await io.rename(dir, `${baseRoot}/${archivedDir}`);
         if (this.isQueryPaused(pageId)) this.setQueryPaused(pageId, false);
         this.removePage(pageId);
@@ -1532,6 +1520,7 @@ class DashboardCoordinator {
             parser: this.parser,
             componentSignatures: this.componentSignatures,
             sleep: cx ? (ms) => cx.sleep(ms) : null,
+            alive: isCurrent,
           })
         : { source: currentSource, errorText, appliedAny: false, rejectedAny: false };
     if (!isCurrent()) return { deleted: false, wroteDisk: false };
@@ -1719,8 +1708,8 @@ class DashboardCoordinator {
     this.pageFingerprints.delete(pageId);
   }
 
-  async cleanupSpacesAndEnded(gen = null) {
-    const isCurrent = () => gen == null || this.isCurrentSync(gen);
+  async cleanupSpacesAndEnded(gen) {
+    const isCurrent = () => this.syncAlive(gen);
     // Snapshot machines() and spaces() synchronously together so a remote
     // disconnect during earlier awaits never looks like deleted spaces.
     const readyMachines = new Set();

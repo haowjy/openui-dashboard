@@ -705,14 +705,16 @@ export function formatAnswers(items, note = "", pageDir = "") {
   return parts.join("\n");
 }
 
-// Shared patch-application loop with injected file I/O.
+// Shared patch-application loop with injected file I/O. `alive`, when given,
+// is asked before each patch's writes: once it says no, a newer run owns the
+// folder and this one stops rather than overwrite page.oui with an older merge.
 export async function applyPatches(
   dir,
   currentSource,
   errorText,
   patchFiles,
   io,
-  { ui, parser, componentSignatures, sleep }
+  { ui, parser, componentSignatures, sleep, alive = null }
 ) {
   let source = currentSource;
   let err = errorText;
@@ -738,6 +740,7 @@ export async function applyPatches(
       }
     }
 
+    if (alive && !alive()) break;
     if (result.ok) {
       source = result.merged;
       await io.writeText(`${dir}/page.oui`, source);
