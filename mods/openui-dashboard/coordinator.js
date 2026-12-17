@@ -44,6 +44,8 @@ const MERMAID_CONCURRENCY = 2;
 const MERMAID_IDLE_MS = 30 * 60 * 1000;
 const MERMAID_SWEEP_MS = 60 * 1000;
 const AGE_TICK_MS = 60 * 1000;
+const SYNC_STALE_MS = 30 * 1000;
+const IO_TIMEOUT_MS = 8000;
 const IMAGE_LOAD_STALE_MS = 30 * 1000;
 const IMAGE_RETRY_BASE_MS = 2000;
 const IMAGE_RETRY_MAX_MS = 60 * 1000;
@@ -60,22 +62,68 @@ const IMAGE_FETCH_SCRIPT =
   'base64 < "$tmp"';
 const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
+function withTimeout(promise, ms, cx, label = "operation") {
+  if (!cx?.timer?.after || !(ms > 0)) return promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cancelTimer = () => {
+      if (timer) {
+        try {
+          timer.cancel?.();
+        } catch {}
+        timer = null;
+      }
+    };
+    timer = cx.timer.after(ms, () => {
+      if (settled) return;
+      settled = true;
+      timer = null;
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    });
+    Promise.resolve(promise).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cancelTimer();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cancelTimer();
+        reject(err);
+      }
+    );
+  });
+}
+
 // Unified local + remote file IO via Herdr's host APIs (`on: null` runs locally).
 // Avoids Node-only `fs/promises` methods (`appendFile`, `rename`, `rm`) that
 // Herdr's runtime does not expose, and makes writes atomic on both local and remote.
-function makeIo(machine = null) {
-  const opts = { on: machine ?? null, timeout: 8000 };
+function makeIo(machine = null, getCx = null) {
+  const opts = { on: machine ?? null, timeout: IO_TIMEOUT_MS };
   const label = machine ?? "local";
   return {
     async readText(filePath) {
       try {
-        return await readTextFile(filePath, machine ? { on: machine } : undefined);
+        return await withTimeout(
+          readTextFile(filePath, machine ? { on: machine } : undefined),
+          IO_TIMEOUT_MS,
+          getCx?.(),
+          `readTextFile (${label})`
+        );
       } catch {
         return null;
       }
     },
     async readTextStrict(filePath) {
-      return await readTextFile(filePath, machine ? { on: machine } : undefined);
+      return await withTimeout(
+        readTextFile(filePath, machine ? { on: machine } : undefined),
+        IO_TIMEOUT_MS,
+        getCx?.(),
+        `readTextFile (${label})`
+      );
     },
     async readdir(dirPath) {
       try {
@@ -181,7 +229,7 @@ function makeIo(machine = null) {
   };
 }
 
-const LOCAL_IO = makeIo(null);
+const LOCAL_IO = makeIo(null, () => coordinator.ownerCx);
 
 function cleanTitle(s) {
   return String(s ?? "")
@@ -517,7 +565,9 @@ class DashboardCoordinator {
     this.ownerCx = null;
     this.watchHandle = null;
     this.pollTimer = null;
-    this.syncInFlight = false;
+    this.syncGen = 0;
+    this.activeSyncGen = null;
+    this.syncActivityAt = 0;
     this.syncQueued = false;
 
     this.configLoaded = false;
@@ -689,6 +739,10 @@ class DashboardCoordinator {
 
   stopOwner() {
     this.ownerCx = null;
+    this.syncGen += 1;
+    this.activeSyncGen = null;
+    this.syncActivityAt = 0;
+    this.syncQueued = false;
     if (this.watchHandle) {
       try {
         this.watchHandle.cancel();
@@ -893,8 +947,24 @@ class DashboardCoordinator {
     });
   }
 
+  makeIo(machine = null) {
+    return makeIo(machine, () => this.ownerCx);
+  }
+
+  // Whether sync `gen` is still the active one; a check that passes counts as
+  // progress, so a sync only goes stale when one await hangs past SYNC_STALE_MS.
+  syncAlive(gen) {
+    if (this.activeSyncGen !== gen) return false;
+    this.syncActivityAt = Date.now();
+    return true;
+  }
+
+  isSyncInFlight() {
+    return this.activeSyncGen !== null && Date.now() - this.syncActivityAt < SYNC_STALE_MS;
+  }
+
   requestSync(cx) {
-    if (this.syncInFlight) {
+    if (this.isSyncInFlight()) {
       this.syncQueued = true;
       return;
     }
@@ -905,12 +975,17 @@ class DashboardCoordinator {
     });
   }
 
-  async getCreatedMs(terminal) {
+  async getCreatedMs(terminal, cx = null) {
     if (this.createdMsCache.has(terminal)) {
       return this.createdMsCache.get(terminal);
     }
     try {
-      const res = await hc(["get", terminal, "--json"]);
+      const res = await withTimeout(
+        hc(["get", terminal, "--json"]),
+        IO_TIMEOUT_MS,
+        cx || this.ownerCx,
+        "hc get"
+      );
       if (res.code === 0) {
         const info = JSON.parse(res.stdout);
         const ms = typeof info.created_ms === "number" ? info.created_ms : null;
@@ -1112,8 +1187,11 @@ class DashboardCoordinator {
     }
   }
 
-  async syncMachinePages(machine, localRoot, liveTerms, cx, io) {
+  async syncMachinePages(machine, localRoot, liveTerms, cx, io, gen) {
+    const isCurrent = () => this.syncAlive(gen);
+
     const probe = await this.probePages(machine, localRoot);
+    if (!isCurrent()) return false;
     let root;
     let dirNames;
     if (probe) {
@@ -1123,6 +1201,7 @@ class DashboardCoordinator {
       root = localRoot ?? this.remotePagesRoots.get(machine) ?? null;
       if (!root) return false;
       const listed = await io.readdir(root);
+      if (!isCurrent()) return false;
       if (!listed) return false;
       dirNames = listed.filter(isSafeName);
     }
@@ -1130,6 +1209,7 @@ class DashboardCoordinator {
     const present = new Set();
 
     for (const dirName of dirNames) {
+      if (!isCurrent()) return false;
       const pageId = machine ? `${machine}/${dirName}` : dirName;
       present.add(pageId);
       const info = probe?.dirs.get(dirName) ?? null;
@@ -1162,7 +1242,8 @@ class DashboardCoordinator {
         const needsStarted = Boolean(live && existing.started == null);
         let reusedId = false;
         if (live && existing.started != null) {
-          const liveStarted = await this.getCreatedMs(terminalAddr);
+          const liveStarted = await this.getCreatedMs(terminalAddr, cx);
+          if (!isCurrent()) return false;
           reusedId = liveStarted != null && liveStarted !== existing.started;
         }
         if (!endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
@@ -1186,7 +1267,8 @@ class DashboardCoordinator {
       }
 
       try {
-        const outcome = await this.syncPageFolder(pageId, liveTerms, cx, machine, root, io);
+        const outcome = await this.syncPageFolder(pageId, liveTerms, cx, machine, root, io, null, gen);
+        if (!isCurrent()) return false;
         if (outcome.deleted) {
           this.removePage(pageId);
         } else if (!outcome.wroteDisk && info?.clean && info.fingerprint != null) {
@@ -1195,6 +1277,7 @@ class DashboardCoordinator {
           this.pageFingerprints.delete(pageId);
         }
       } catch {
+        if (!isCurrent()) return false;
         // Transient error on one page should not abort other pages.
         this.pageFingerprints.delete(pageId);
       }
@@ -1203,18 +1286,22 @@ class DashboardCoordinator {
     // Never delete a page on probe output alone: verify directly on disk that
     // the folder is gone before removing it from `this.pages`.
     for (const [id, page] of [...this.pages.entries()]) {
+      if (!isCurrent()) return false;
       const m = page.machine ?? parsePageId(id).machine;
       if (m !== (machine ?? null) || present.has(id)) continue;
       try {
         const dirInfo = await io.inspectPageDir(page.pageDir);
+        if (!isCurrent()) return false;
         if (!dirInfo.exists) {
           this.removePage(id);
         } else {
-          const outcome = await this.syncPageFolder(id, liveTerms, cx, machine, root, io, dirInfo);
+          const outcome = await this.syncPageFolder(id, liveTerms, cx, machine, root, io, dirInfo, gen);
+          if (!isCurrent()) return false;
           if (outcome.deleted) this.removePage(id);
           else this.pageFingerprints.delete(id);
         }
       } catch {
+        if (!isCurrent()) return false;
         // Transient error: leave the page in memory and retry on the next sync.
       }
     }
@@ -1223,17 +1310,22 @@ class DashboardCoordinator {
   }
 
   async syncOnce(cx) {
-    if (this.syncInFlight) {
+    if (this.isSyncInFlight()) {
       this.syncQueued = true;
       return;
     }
-    this.syncInFlight = true;
+    const gen = ++this.syncGen;
+    this.activeSyncGen = gen;
+    this.syncActivityAt = Date.now();
     try {
       await this.ensureConfig();
+      if (!this.syncAlive(gen)) return;
+
       const root = this.pagesRoot();
       try {
         await fs.mkdir(root, { recursive: true });
       } catch {}
+      if (!this.syncAlive(gen)) return;
 
       this.prunePagePanes();
       const liveTerms = resolveLiveTerminals();
@@ -1245,7 +1337,8 @@ class DashboardCoordinator {
 
       // Scan local machine first so local watchFolder updates are never blocked
       // by slow or timing-out remote machines.
-      await this.syncMachinePages(null, root, liveTerms, cx, LOCAL_IO);
+      await this.syncMachinePages(null, root, liveTerms, cx, LOCAL_IO, gen);
+      if (!this.syncAlive(gen)) return;
 
       // Collect available remote machines
       const remoteMachines = [];
@@ -1272,18 +1365,25 @@ class DashboardCoordinator {
         // Notify local changes immediately before awaiting remote RPCs
         this.flushSyncNotify();
         await Promise.allSettled(
-          remoteMachines.map((m) => this.syncMachinePages(m, null, liveTerms, cx, makeIo(m)))
+          remoteMachines.map((m) => this.syncMachinePages(m, null, liveTerms, cx, this.makeIo(m), gen))
         );
+        if (!this.syncAlive(gen)) return;
         this.hasSyncedRemotes = true;
       }
 
-      await this.cleanupSpacesAndEnded();
+      await this.cleanupSpacesAndEnded(gen);
+      if (!this.syncAlive(gen)) return;
       this.flushSyncNotify();
     } finally {
-      this.syncInFlight = false;
-      if (this.syncQueued) {
-        this.syncQueued = false;
-        this.requestSync(cx);
+      if (this.activeSyncGen === gen) {
+        this.activeSyncGen = null;
+        this.syncActivityAt = 0;
+        if (this.syncQueued && this.ownerCx) {
+          this.syncQueued = false;
+          this.requestSync(this.ownerCx);
+        } else {
+          this.syncQueued = false;
+        }
       }
     }
   }
@@ -1291,10 +1391,12 @@ class DashboardCoordinator {
   // Authoritative full per-page read: inspects the folder directly on disk,
   // reads existing files strictly (a failed read aborts instead of pretending
   // the file is absent), applies waiting patches, and updates `this.pages`.
-  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir = null) {
+  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
+    const isCurrent = () => this.syncAlive(gen);
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
     const dir = `${baseRoot}/${dirName}`;
     const dirInfo = inspectedDir ?? (await io.inspectPageDir(dir));
+    if (!isCurrent()) return { deleted: false, wroteDisk: false };
     if (!dirInfo.exists) {
       return { deleted: true, wroteDisk: false };
     }
@@ -1308,6 +1410,7 @@ class DashboardCoordinator {
       hasFile("error.txt") ? io.readTextStrict(`${dir}/error.txt`) : Promise.resolve(null),
       hasFile("answers.jsonl") ? io.readTextStrict(`${dir}/answers.jsonl`) : Promise.resolve(null),
     ]);
+    if (!isCurrent()) return { deleted: false, wroteDisk: false };
 
     let meta = null;
     if (metaRaw) {
@@ -1322,7 +1425,8 @@ class DashboardCoordinator {
     // Terminal ID reuse guard: if a live terminal with this ID started at a
     // different created_ms than meta.started, rename the old folder aside.
     if (live && meta?.started != null) {
-      const liveStarted = await this.getCreatedMs(terminalAddr);
+      const liveStarted = await this.getCreatedMs(terminalAddr, cx);
+      if (!isCurrent()) return { deleted: false, wroteDisk: false };
       if (liveStarted != null && liveStarted !== meta.started) {
         const archivedDir = subName
           ? `${baseTerminal}-${meta.started}--${subName}`
@@ -1330,6 +1434,7 @@ class DashboardCoordinator {
         meta.ended = true;
         meta.ended_at = meta.ended_at ?? Date.now();
         await io.writeText(`${dir}/meta.json`, JSON.stringify(meta, null, 2));
+        if (!isCurrent()) return { deleted: false, wroteDisk: true };
         await io.rename(dir, `${baseRoot}/${archivedDir}`);
         if (this.isQueryPaused(pageId)) this.setQueryPaused(pageId, false);
         this.removePage(pageId);
@@ -1348,7 +1453,8 @@ class DashboardCoordinator {
     // Herdr on that machine and a remote Herdr viewing it never clash).
     let metaDirty = false;
     if (!meta) {
-      const started = live ? await this.getCreatedMs(terminalAddr) : null;
+      const started = live ? await this.getCreatedMs(terminalAddr, cx) : null;
+      if (!isCurrent()) return { deleted: false, wroteDisk: false };
       meta = {
         terminal: baseTerminal,
         space: unqualifySpace(live?.space ?? null),
@@ -1363,7 +1469,8 @@ class DashboardCoordinator {
     } else {
       if (live) {
         if (meta.started == null) {
-          const started = await this.getCreatedMs(terminalAddr);
+          const started = await this.getCreatedMs(terminalAddr, cx);
+          if (!isCurrent()) return { deleted: false, wroteDisk: false };
           if (started != null) {
             meta.started = started;
             metaDirty = true;
@@ -1413,8 +1520,10 @@ class DashboardCoordinator {
             parser: this.parser,
             componentSignatures: this.componentSignatures,
             sleep: cx ? (ms) => cx.sleep(ms) : null,
+            alive: isCurrent,
           })
         : { source: currentSource, errorText, appliedAny: false, rejectedAny: false };
+    if (!isCurrent()) return { deleted: false, wroteDisk: false };
     currentSource = patchRes.source;
     errorText = patchRes.errorText;
     const appliedAny = patchRes.appliedAny;
@@ -1425,6 +1534,7 @@ class DashboardCoordinator {
 
     if (metaDirty) {
       await io.writeText(`${dir}/meta.json`, JSON.stringify(meta, null, 2));
+      if (!isCurrent()) return { deleted: false, wroteDisk: true };
     }
 
     // Parse current page.oui
@@ -1592,13 +1702,14 @@ class DashboardCoordinator {
   async appendAnswers(pageId, entries) {
     const page = this.pages.get(pageId);
     if (!page?.pageDir) return;
-    const io = makeIo(page.machine);
+    const io = this.makeIo(page.machine);
     const lines = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
     await io.appendText(`${page.pageDir}/answers.jsonl`, lines);
     this.pageFingerprints.delete(pageId);
   }
 
-  async cleanupSpacesAndEnded() {
+  async cleanupSpacesAndEnded(gen) {
+    const isCurrent = () => this.syncAlive(gen);
     // Snapshot machines() and spaces() synchronously together so a remote
     // disconnect during earlier awaits never looks like deleted spaces.
     const readyMachines = new Set();
@@ -1612,6 +1723,7 @@ class DashboardCoordinator {
     );
     // Remove pages belonging to deleted spaces (only on ready machines)
     for (const page of [...this.pages.values()]) {
+      if (!isCurrent()) return;
       if (!readyMachines.has(page.machine)) continue;
       if (page.space && !validSpaceIds.has(page.space)) {
         await this.dismissPage(page.pageId);
@@ -1630,6 +1742,7 @@ class DashboardCoordinator {
       if (list.length <= MAX_ENDED_PER_SPACE) continue;
       list.sort((a, b) => (b.ended_at ?? b.updated_at) - (a.ended_at ?? a.updated_at));
       for (const old of list.slice(MAX_ENDED_PER_SPACE)) {
+        if (!isCurrent()) return;
         await this.dismissPage(old.pageId);
       }
     }
@@ -1638,7 +1751,7 @@ class DashboardCoordinator {
   async dismissPage(pageId) {
     const page = this.pages.get(pageId);
     if (!page?.pageDir) return;
-    const io = makeIo(page.machine);
+    const io = this.makeIo(page.machine);
     this.disposeRuntime(pageId);
     this.pages.delete(pageId);
     this.pageFingerprints.delete(pageId);
