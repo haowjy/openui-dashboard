@@ -580,6 +580,7 @@ function DashboardApp() {
   const selectedRowRef = useRef(null);
   const copiedTimerRef = useRef(null);
   const clearModalRef = useRef(null);
+  const clearConfirmRef = useRef(null);
 
   // Sync dark/light class on documentElement for shell chrome CSS
   useEffect(() => {
@@ -1062,19 +1063,10 @@ function DashboardApp() {
 
   useEffect(() => {
     if (!clearModalPage) return;
-    clearModalRef.current?.focus();
-    const onKeyDown = (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (!clearingPageId) setClearModalPage(null);
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        if (!clearingPageId) performClearPage(clearModalPage.pageId);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [clearModalPage, clearingPageId, performClearPage]);
+    // showModal keeps focus inside and hands it back on close.
+    clearModalRef.current?.showModal();
+    clearConfirmRef.current?.focus();
+  }, [clearModalPage]);
 
   const handleCopy = async () => {
     if (!page) return;
@@ -1208,6 +1200,8 @@ function DashboardApp() {
                   <button
                     type="button"
                     className="od-btn od-btn-ghost od-hdr-clear-btn"
+                    title="Clear dashboard"
+                    aria-label="Clear dashboard"
                     disabled={clearingPageId === page.pageId}
                     onClick={handleClearPageClick}
                   >
@@ -1374,50 +1368,54 @@ function DashboardApp() {
         </main>
       </div>
       {clearModalPage && (
-        <div
-          className="od-modal-backdrop"
+        <dialog
+          ref={clearModalRef}
+          className="od-modal"
+          aria-labelledby="od-clear-modal-title"
+          onCancel={(e) => {
+            if (clearingPageId) e.preventDefault();
+          }}
+          onClose={() => setClearModalPage(null)}
+          onKeyDown={(e) => {
+            // The Enter that opened this dialog, still held, must not confirm it.
+            if (e.key === "Enter" && e.repeat) e.preventDefault();
+          }}
           onClick={(e) => {
-            if (e.target === e.currentTarget && !clearingPageId) {
-              setClearModalPage(null);
-            }
+            if (e.target !== e.currentTarget || clearingPageId) return;
+            const r = e.currentTarget.getBoundingClientRect();
+            const inside =
+              e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+            if (!inside) e.currentTarget.close();
           }}
         >
-          <div
-            ref={clearModalRef}
-            className="od-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="od-clear-modal-title"
-            tabIndex={-1}
-          >
-            <h2 id="od-clear-modal-title" className="od-modal-title">
-              Clear dashboard?
-            </h2>
-            <p className="od-modal-body">
-              {clearModalPage.subCount > 0
-                ? `An agent is still active for this page. Clearing removes it and its ${clearModalPage.subCount} ${clearModalPage.subCount === 1 ? "sub-dashboard" : "sub-dashboards"} from disk.`
-                : "An agent is still active for this page. Clearing removes it from disk."}
-            </p>
-            <div className="od-modal-actions">
-              <button
-                type="button"
-                className="od-btn od-btn-ghost"
-                disabled={Boolean(clearingPageId)}
-                onClick={() => setClearModalPage(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="od-btn od-btn-danger"
-                disabled={Boolean(clearingPageId)}
-                onClick={() => performClearPage(clearModalPage.pageId)}
-              >
-                {clearingPageId ? "Clearing…" : "Clear"}
-              </button>
-            </div>
+          <h2 id="od-clear-modal-title" className="od-modal-title">
+            Clear dashboard?
+          </h2>
+          <p className="od-modal-body">
+            {clearModalPage.subCount > 0
+              ? `An agent is still active for this page. Clearing removes it and its ${clearModalPage.subCount} ${clearModalPage.subCount === 1 ? "sub-dashboard" : "sub-dashboards"} from disk.`
+              : "An agent is still active for this page. Clearing removes it from disk."}
+          </p>
+          <div className="od-modal-actions">
+            <button
+              type="button"
+              className="od-btn od-btn-ghost"
+              disabled={Boolean(clearingPageId)}
+              onClick={() => clearModalRef.current?.close()}
+            >
+              Cancel
+            </button>
+            <button
+              ref={clearConfirmRef}
+              type="button"
+              className="od-btn od-btn-danger"
+              disabled={Boolean(clearingPageId)}
+              onClick={() => performClearPage(clearModalPage.pageId)}
+            >
+              {clearingPageId ? "Clearing…" : "Clear"}
+            </button>
           </div>
-        </div>
+        </dialog>
       )}
     </ThemeProvider>
   );

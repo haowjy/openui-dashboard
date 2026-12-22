@@ -321,7 +321,7 @@ class StandaloneStore {
     const { library, componentSignatures } = createOpenUIHerdrLibrary(this.ui, config);
     this.componentSignatures = componentSignatures;
     this.parser = this.ui.createParser(library.toJSONSchema(), "Stack");
-    this.syncing = false;
+    this.syncing = null; // the sync in flight, if any
     this.queued = false;
     this.deleting = new Set();
   }
@@ -331,7 +331,11 @@ class StandaloneStore {
       this.queued = true;
       return;
     }
-    this.syncing = true;
+    this.syncing = this.runSync();
+    await this.syncing;
+  }
+
+  async runSync() {
     try {
       await fsp.mkdir(this.pagesDir, { recursive: true });
       const entries = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
@@ -354,12 +358,35 @@ class StandaloneStore {
 
       if (changed) this.broadcast();
     } finally {
-      this.syncing = false;
+      this.syncing = null;
       if (this.queued) {
         this.queued = false;
         this.sync();
       }
     }
+  }
+
+  // Delete a page folder and, for a main page, its sub-dashboards. Returns the
+  // cleared names, or null if there is no such page. Patch writes create missing
+  // folders, so wait for the sync in flight; later syncs skip `deleting`.
+  async clear(pageId) {
+    const onDisk = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && isSafeName(e.name))
+      .map((e) => e.name);
+    const names = onDisk.filter((name) => name === pageId || parentPageId(name) === pageId);
+    if (!names.includes(pageId)) return null;
+    for (const name of names) this.deleting.add(name);
+    try {
+      await this.syncing?.catch(() => {});
+      for (const name of names) {
+        await fsp.rm(path.join(this.pagesDir, name), { recursive: true, force: true });
+        this.pages.delete(name);
+      }
+    } finally {
+      for (const name of names) this.deleting.delete(name);
+      this.broadcast();
+    }
+    return names;
   }
 
   async syncPage(pageId) {
@@ -408,7 +435,6 @@ class StandaloneStore {
     }
 
     if (metaDirty) {
-      if (this.deleting.has(pageId)) return this.pages.delete(pageId);
       try {
         await fsp.writeFile(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
       } catch (err) {
@@ -924,27 +950,21 @@ const INDEX_HTML = `<!doctype html>
     padding: 0 8px;
     font-size: 11px;
   }
-  .od-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 50;
+  .od-modal::backdrop {
     background: rgba(0, 0, 0, 0.35);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
   }
   .od-modal {
-    width: min(400px, 100%);
+    width: min(400px, calc(100% - 32px));
     background: var(--openui-foreground, #ffffff);
     border: 1px solid color-mix(in srgb, var(--openui-text-neutral-primary, #18181b) 14%, transparent);
     border-radius: 10px;
     padding: 16px;
     box-shadow: var(--openui-shadow-l, 0 12px 32px rgba(0, 0, 0, 0.18));
+  }
+  .od-modal[open] {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    outline: none;
   }
   .od-modal-title {
     margin: 0;
@@ -1241,52 +1261,8 @@ waiting answers, sub-dashboards, dashboard:// links), then exits.`);
           if (Object.keys(body).length !== 1 || !isSafeName(pageId)) {
             return replyJson(400, { error: "Expected pageId" });
           }
-          const root = await fsp.realpath(pagesDir);
-          const targetDir = path.resolve(root, pageId);
-          if (path.dirname(targetDir) !== root || !targetDir.startsWith(root + path.sep)) {
-            return replyJson(400, { error: "Invalid pageId" });
-          }
-          const existsOnDisk = await fsp
-            .lstat(targetDir)
-            .then((s) => s.isDirectory(), () => false);
-          if (!store.pages.has(pageId) && !existsOnDisk) {
-            return replyJson(404, { error: "Unknown page" });
-          }
-
-          const toDelete = new Set([pageId]);
-          if (!parentPageId(pageId)) {
-            const prefix = `${pageId}--`;
-            const entries = await fsp.readdir(root, { withFileTypes: true });
-            for (const entry of entries) {
-              if (entry.isDirectory() && entry.name.startsWith(prefix) && isSafeName(entry.name)) {
-                toDelete.add(entry.name);
-              }
-            }
-          }
-
-          const cleared = [];
-          for (const name of toDelete) {
-            if (!isSafeName(name)) continue;
-            const resolved = path.resolve(root, name);
-            if (path.dirname(resolved) !== root || !resolved.startsWith(root + path.sep)) continue;
-            store.deleting.add(name);
-            cleared.push(name);
-          }
-          let removedAny = false;
-          try {
-            for (const name of cleared) {
-              const resolved = path.resolve(root, name);
-              await fsp.rm(resolved, { recursive: true, force: true });
-              if (store.pages.delete(name)) removedAny = true;
-            }
-          } finally {
-            for (const name of cleared) {
-              store.deleting.delete(name);
-            }
-          }
-
-          if (removedAny) store.broadcast();
-          await store.sync();
+          const cleared = await store.clear(pageId);
+          if (!cleared) return replyJson(404, { error: "Unknown page" });
           return replyJson(200, { cleared });
         } catch (err) {
           return replyJson(400, { error: String(err?.message ?? err) });
