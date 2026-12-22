@@ -30,6 +30,7 @@ import {
   formatAnswers,
   formatDuration,
   isSafeName,
+  parentPageId,
   parseAnswersJsonl,
   parsePageId,
 } from "./core.js";
@@ -1748,14 +1749,25 @@ class DashboardCoordinator {
     }
   }
 
+  getSubpageIds(pageId) {
+    if (!pageId || parsePageId(pageId).subName) return [];
+    return [...this.pages.keys()].filter((id) => parentPageId(id) === pageId);
+  }
+
   async dismissPage(pageId) {
     const page = this.pages.get(pageId);
     if (!page?.pageDir) return;
-    const io = this.makeIo(page.machine);
-    this.disposeRuntime(pageId);
-    this.pages.delete(pageId);
-    this.pageFingerprints.delete(pageId);
-    await io.rmDir(page.pageDir);
+    const targets = [];
+    for (const id of [pageId, ...this.getSubpageIds(pageId)]) {
+      const target = this.pages.get(id);
+      if (!target?.pageDir) continue;
+      targets.push(target);
+      this.pages.delete(id);
+      this.disposeRuntime(id);
+      this.pageFingerprints.delete(id);
+      if (this.isQueryPaused(id)) this.setQueryPaused(id, false);
+    }
+    await Promise.all(targets.map((target) => this.makeIo(target.machine).rmDir(target.pageDir)));
     this.notifyAll();
   }
 
@@ -2028,19 +2040,38 @@ class DashboardCoordinator {
 
   // Resolve a `props.page` value to this window's coordinator pageId.
   // Herdr stores mod props verbatim in each machine's core doc (never
-  // machine-qualifying them), so panes/tabs store an unqualified dirName and
-  // resolve against the active space's machine here. Popout overlays are
-  // window-local and always pass the full pageId.
-  resolvePageId(rawPageId, { popout = false } = {}) {
+  // machine-qualifying them), so panes/tabs store an unqualified dirName.
+  // Resolve against the pane's own machine when adopted, else the active
+  // space's machine (with a unique dirName fallback before adoption). Popout
+  // overlays are window-local and always pass the full pageId.
+  resolvePageId(rawPageId, { popout = false, ownPaneId = null } = {}) {
     if (!rawPageId) return null;
     const raw = String(rawPageId);
     if (popout) return raw;
     const { machine, dirName } = parsePageId(raw);
     if (!machine) {
+      if (ownPaneId) {
+        const slash = ownPaneId.indexOf("/");
+        const paneMachine = slash === -1 ? null : ownPaneId.slice(0, slash);
+        return paneMachine ? `${paneMachine}/${dirName}` : dirName;
+      }
       const allSpaces = spaces() ?? [];
       const activeSpaceId = focused()?.space ?? allSpaces.find((s) => s.active)?.id ?? null;
       const activeMachine = allSpaces.find((s) => s.id === activeSpaceId)?.machine ?? null;
-      return activeMachine ? `${activeMachine}/${dirName}` : dirName;
+      const candidate = activeMachine ? `${activeMachine}/${dirName}` : dirName;
+      if (this.pages.has(candidate)) return candidate;
+      let uniqueMatch = null;
+      for (const id of this.pages.keys()) {
+        if (parsePageId(id).dirName === dirName) {
+          if (uniqueMatch !== null) {
+            uniqueMatch = null;
+            break;
+          }
+          uniqueMatch = id;
+        }
+      }
+      if (uniqueMatch !== null) return uniqueMatch;
+      return candidate;
     }
     if (this.pages.has(raw)) return raw;
     // Backwards-compat: if a remote Herdr wrote a machine-qualified pageId
@@ -2204,7 +2235,13 @@ class DashboardCoordinator {
     const page = this.pages.get(pageId);
     if (!page) return;
     const allSpaces = spaces() ?? [];
-    const targetSpace = page.space || allSpaces.find((s) => s.active)?.id || null;
+    const pageMachine = page.machine ?? null;
+    const targetSpace =
+      page.space ||
+      allSpaces.find((s) => (s.machine ?? null) === pageMachine && s.active)?.id ||
+      allSpaces.find((s) => (s.machine ?? null) === pageMachine)?.id ||
+      allSpaces.find((s) => s.active)?.id ||
+      null;
     if (!targetSpace) return;
 
     const allPanes = panes() ?? [];
@@ -2246,6 +2283,25 @@ class DashboardCoordinator {
     if (existing) {
       this.focusPagePane(existing);
       return;
+    }
+    // `knownPagePanes` is per-device: if another device already opened a split
+    // beside this single-terminal agent, adopt and focus it instead of splitting
+    // a duplicate.
+    const terminalCount = allPanes.filter((p) => p.tab === agentPane.tab && p.terminal).length;
+    if (terminalCount === 1) {
+      const untracked = allPanes.filter(
+        (p) =>
+          p.tab === agentPane.tab &&
+          p.mod === "openui-dashboard" &&
+          (!this.pagePanes.has(p.pane) || this.pagePanes.get(p.pane) === pageId)
+      );
+      if (untracked.length === 1) {
+        const adopted = untracked[0];
+        this.pagePanes.set(adopted.pane, pageId);
+        this.persistPagePanes();
+        this.focusPagePane(adopted);
+        return;
+      }
     }
     run("tab.select", { id: agentPane.tab });
     const { dirName } = parsePageId(pageId);

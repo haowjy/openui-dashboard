@@ -197,6 +197,14 @@ export default class OpenUIDashboard extends View {
         this.lbFocus.focus();
       });
     }
+    if (p.mode === "confirm-clear") {
+      this.confirmFocus = cx.focus_handle();
+      this.confirmSubmitted = false;
+      cx.spawn(async (taskCx) => {
+        await taskCx.sleep(0);
+        if (this.alive) this.confirmFocus.focus();
+      });
+    }
     // View-owned GPUI text editors (both composer and Form inputs) so closing
     // another view never releases an entity this view still renders.
     this.textStates = new Map(); // key -> { state, resetSeq? }
@@ -224,7 +232,7 @@ export default class OpenUIDashboard extends View {
     if (initialMode === "window" && initialPage) {
       this.selectInWindow(initialPage);
     }
-    if (initialPage && !checking()) {
+    if (initialPage && (initialMode === "page" || initialMode === "window") && !checking()) {
       this.createComposerState(initialPage);
     }
 
@@ -615,11 +623,12 @@ export default class OpenUIDashboard extends View {
     const mode = p.mode ?? (p.page ? "page" : "window");
     if (mode === "sidebar") return this.renderSidebar();
     if (mode === "menu") return this.renderContextMenu(p.page, p.overlay);
+    if (mode === "confirm-clear") return this.renderConfirmClear(p.page, p.overlay);
     if (mode === "image") {
       return this.renderImageLightbox(p.src, p.alt, p.overlay, p.gallery ?? null, p.openSeq ?? null);
     }
     if (mode === "page") {
-      const resolvedPage = coordinator.resolvePageId(p.page);
+      const resolvedPage = coordinator.resolvePageId(p.page, { ownPaneId: this.ownPaneId });
       if (!p.overlay && !checking() && resolvedPage && !this.ownPaneId) {
         this.ownPaneId = coordinator.adoptPagePane(this, resolvedPage);
       }
@@ -938,6 +947,133 @@ export default class OpenUIDashboard extends View {
     return this.frame ? windowFrame(view, this, this.frameMin) : view;
   }
 
+  requestClearPage(page, cx) {
+    if (!page) return;
+    if (!page.ended) {
+      openOverlay({
+        mod: "openui-dashboard",
+        kind: "dialog",
+        width: 380,
+        height: 170,
+        props: { mode: "confirm-clear", page: page.pageId },
+      });
+      return;
+    }
+    cx.spawn(
+      async () => {
+        await coordinator.dismissPage(page.pageId);
+      },
+      { owner: null }
+    );
+  }
+
+  renderConfirmClear(pageId, overlayId) {
+    const t = theme();
+    const page = pageId ? coordinator.pages.get(pageId) : null;
+    const close = () => {
+      if (overlayId) closeOverlay(overlayId);
+    };
+    if (!page) {
+      if (overlayId && !this.confirmSubmitted && !checking()) {
+        this.confirmSubmitted = true;
+        queueMicrotask(close);
+      }
+      return div().size_full().bg(t.popover ?? t.surface);
+    }
+
+    const confirm = (cx) => {
+      if (this.confirmSubmitted) return;
+      this.confirmSubmitted = true;
+      close();
+      if (!coordinator.pages.has(page.pageId)) return;
+      cx.spawn(
+        async () => {
+          await coordinator.dismissPage(page.pageId);
+        },
+        { owner: null }
+      );
+    };
+
+    const subCount = coordinator.getSubpageIds(page.pageId).length;
+    const subText =
+      subCount > 0 ? ` and ${subCount} ${subCount === 1 ? "sub-dashboard" : "sub-dashboards"}` : "";
+    const detail = `An agent is still active for this pane. Clearing removes the current page${subText} from disk; the agent can write a new page on its next patch.`;
+
+    const btn = (id, label, bg, fg, border, onClick, { bold = false } = {}) =>
+      div()
+        .id(id)
+        .h(32)
+        .px(14)
+        .flex()
+        .flex_row()
+        .items_center()
+        .rounded(8)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .when(bold, (el) => el.font_medium())
+        .cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(onClick)
+        .child(label);
+
+    return div()
+      .id("confirm-clear")
+      .when(Boolean(this.confirmFocus), (el) => el.track_focus(this.confirmFocus))
+      .on_key_down((e, cx) => {
+        if (e.key === "enter") confirm(cx);
+        else if (e.key === "escape") close();
+        else return;
+        cx.stop_propagation();
+      })
+      .flex()
+      .flex_col()
+      .size_full()
+      .min_h(0)
+      .p(18)
+      .gap(12)
+      .rounded(RADIUS.lg)
+      .bg(t.popover ?? t.surface)
+      .border_1()
+      .border_color(t.border)
+      .text_size(13)
+      .child(
+        div()
+          .flex()
+          .flex_row()
+          .items_center()
+          .child(
+            div()
+              .flex_1()
+              .text_size(15)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child("Clear dashboard?")
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Esc"))
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .text_color(t.muted)
+          .child(detail)
+      )
+      .child(
+        div()
+          .flex()
+          .flex_row()
+          .justify_end()
+          .gap(8)
+          .text_size(12)
+          .child(btn("confirm-clear-cancel", "Cancel", t.raised, t.foreground, t.input ?? t.border, () => close()))
+          .child(btn("confirm-clear-ok", "Clear", t.blocked, t.background, t.blocked, (_e, cx) => confirm(cx), { bold: true }))
+      );
+  }
+
   renderContextMenu(pageId, overlayId) {
     const t = theme();
     const page = pageId ? coordinator.pages.get(pageId) : null;
@@ -1013,11 +1149,9 @@ export default class OpenUIDashboard extends View {
       menuItem(
         "ctx-dismiss",
         "dismiss",
-        "Dismiss page",
+        "Clear dashboard",
         (cx) => {
-          cx.spawn(async () => {
-            await coordinator.dismissPage(page.pageId);
-          });
+          this.requestClearPage(page, cx);
         },
         { danger: true }
       )
@@ -1665,25 +1799,26 @@ export default class OpenUIDashboard extends View {
                 .child("Patch error")
             )
           )
-          .when(page.ended, (el) =>
-            el.child(
-              div()
-                .id(`dismiss-${page.pageId}`)
-                .px(6)
-                .py(2)
-                .rounded(RADIUS.sm)
-                .text_size(TYPE.xs)
-                .text_color(t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .on_click((_e, cx) => {
-                  cx.spawn(async () => {
-                    await coordinator.dismissPage(page.pageId);
-                  });
-                })
-                .child("Dismiss")
-            )
+          .child(
+            div()
+              .id(`clear-page-${page.pageId}`)
+              .px(6)
+              .py(2)
+              .rounded(RADIUS.sm)
+              .text_size(TYPE.xs)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(
+                page.ended
+                  ? "Clear dashboard"
+                  : "Clear dashboard (asks to confirm while agent is active)"
+              )
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                this.requestClearPage(page, cx);
+              })
+              .child("Clear")
           )
       );
 
