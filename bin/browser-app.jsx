@@ -1052,7 +1052,7 @@ function DashboardApp() {
       return;
     }
     const subCount = !parentPageId(page.pageId)
-      ? (data.pages || []).filter((p) => p.pageId.startsWith(`${page.pageId}--`)).length
+      ? (data.pages || []).filter((p) => parentPageId(p.pageId) === page.pageId).length
       : 0;
     setClearModalPage({ pageId: page.pageId, subCount });
   };

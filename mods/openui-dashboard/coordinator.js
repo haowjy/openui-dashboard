@@ -590,6 +590,7 @@ class DashboardCoordinator {
     this.pageFingerprints = new Map();
     this.pageSyncs = new Map(); // pageId -> its folder read in flight
     this.dismissing = new Set(); // pageIds whose folder is being deleted
+    this.pendingSplits = new Set(); // pageIds awaiting the pane-adopt timer
     this.ageTimer = null;
     this.syncDirty = false;
     // paneId -> pageId for every open mode:"page" pane (splits & standalone tabs),
@@ -747,6 +748,7 @@ class DashboardCoordinator {
     this.activeSyncGen = null;
     this.syncActivityAt = 0;
     this.syncQueued = false;
+    this.pendingSplits.clear();
     if (this.watchHandle) {
       try {
         this.watchHandle.cancel();
@@ -832,7 +834,7 @@ class DashboardCoordinator {
     const hasQueries = (parsed?.queryStatements?.length ?? 0) > 0;
     // A pause belongs to this agent's run: a later agent in the same terminal starts unpaused.
     if (isEnded && this.isQueryPaused(pageId)) this.setQueryPaused(pageId, false);
-    if (!hasQueries || isEnded || !this.ownerCx || !this.isPageShown(pageId)) {
+    if (!this.pages.has(pageId) || !hasQueries || isEnded || !this.ownerCx || !this.isPageShown(pageId)) {
       this.disposeRuntime(pageId);
       return;
     }
@@ -1249,6 +1251,7 @@ class DashboardCoordinator {
         if (live && existing.started != null) {
           const liveStarted = await this.getCreatedMs(terminalAddr, cx);
           if (!isCurrent()) return false;
+          if (this.dismissing.has(pageId) || this.pages.get(pageId) !== existing) continue;
           reusedId = liveStarted != null && liveStarted !== existing.started;
         }
         if (!endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
@@ -2071,12 +2074,10 @@ class DashboardCoordinator {
   // Resolve against the pane's own machine when adopted, else the active
   // space's machine, which is right for any pane on screen. Don't guess from
   // which pages exist: machines reuse terminal IDs, so a cleared page's pane
-  // would show another machine's page. Popout overlays are window-local and
-  // always pass the full pageId.
-  resolvePageId(rawPageId, { popout = false, ownPaneId = null } = {}) {
+  // would show another machine's page.
+  resolvePageId(rawPageId, { ownPaneId = null } = {}) {
     if (!rawPageId) return null;
     const raw = String(rawPageId);
-    if (popout) return raw;
     const { machine, dirName } = parsePageId(raw);
     if (!machine) {
       if (ownPaneId) {
@@ -2321,13 +2322,19 @@ class DashboardCoordinator {
       onDone();
       return;
     }
+    if (this.pendingSplits.has(pageId)) return;
+    this.pendingSplits.add(pageId);
     this.ownerCx.spawn(
       async (taskCx) => {
-        await taskCx.sleep(PANE_ADOPT_MS);
-        const opened = this.findPagePane(pageId, panes() ?? [], (p) => p.tab === agentPane.tab);
-        if (opened) this.focusPagePane(opened);
-        else split();
-        onDone();
+        try {
+          await taskCx.sleep(PANE_ADOPT_MS);
+          const opened = this.findPagePane(pageId, panes() ?? [], (p) => p.tab === agentPane.tab);
+          if (opened) this.focusPagePane(opened);
+          else split();
+          onDone();
+        } finally {
+          this.pendingSplits.delete(pageId);
+        }
       },
       { owner: null }
     );

@@ -321,72 +321,88 @@ class StandaloneStore {
     const { library, componentSignatures } = createOpenUIHerdrLibrary(this.ui, config);
     this.componentSignatures = componentSignatures;
     this.parser = this.ui.createParser(library.toJSONSchema(), "Stack");
-    this.syncing = null; // the sync in flight, if any
+    this.busy = null; // exclusive disk op (sync or clear) in flight
     this.queued = false;
-    this.deleting = new Set();
   }
 
-  async sync() {
-    if (this.syncing) {
+  sync() {
+    if (this.busy) {
       this.queued = true;
-      return;
+      return this.busy;
     }
-    this.syncing = this.runSync();
-    await this.syncing;
+    const op = this.runSync().finally(() => {
+      if (this.busy === op) this.busy = null;
+      if (this.queued) {
+        this.queued = false;
+        this.sync().catch(() => {});
+      }
+    });
+    this.busy = op;
+    return op;
   }
 
   async runSync() {
-    try {
-      await fsp.mkdir(this.pagesDir, { recursive: true });
-      const entries = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
-        .filter((e) => e.isDirectory() && isSafeName(e.name) && !this.deleting.has(e.name))
-        .map((e) => e.name)
-        .sort();
+    await fsp.mkdir(this.pagesDir, { recursive: true });
+    const entries = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && isSafeName(e.name))
+      .map((e) => e.name)
+      .sort();
 
-      const present = new Set(entries);
-      let changed = false;
-      for (const id of [...this.pages.keys()]) {
-        if (!present.has(id)) {
-          this.pages.delete(id);
-          changed = true;
-        }
-      }
-
-      for (const pageId of entries) {
-        if (await this.syncPage(pageId)) changed = true;
-      }
-
-      if (changed) this.broadcast();
-    } finally {
-      this.syncing = null;
-      if (this.queued) {
-        this.queued = false;
-        this.sync();
+    const present = new Set(entries);
+    let changed = false;
+    for (const id of [...this.pages.keys()]) {
+      if (!present.has(id)) {
+        this.pages.delete(id);
+        changed = true;
       }
     }
+
+    for (const pageId of entries) {
+      if (await this.syncPage(pageId)) changed = true;
+    }
+
+    if (changed) this.broadcast();
   }
 
   // Delete a page folder and, for a main page, its sub-dashboards. Returns the
-  // cleared names, or null if there is no such page. Patch writes create missing
-  // folders, so wait for the sync in flight; later syncs skip `deleting`.
+  // cleared names, or null if there is no such page. Serialized with sync() on
+  // `this.busy` so a patch write can't recreate a folder being removed.
   async clear(pageId) {
-    const onDisk = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory() && isSafeName(e.name))
-      .map((e) => e.name);
-    const names = onDisk.filter((name) => name === pageId || parentPageId(name) === pageId);
-    if (!names.includes(pageId)) return null;
-    for (const name of names) this.deleting.add(name);
-    try {
-      await this.syncing?.catch(() => {});
-      for (const name of names) {
-        await fsp.rm(path.join(this.pagesDir, name), { recursive: true, force: true });
-        this.pages.delete(name);
-      }
-    } finally {
-      for (const name of names) this.deleting.delete(name);
-      this.broadcast();
+    while (this.busy) {
+      await this.busy.catch(() => {});
     }
-    return names;
+    const op = (async () => {
+      let dirEntries;
+      try {
+        dirEntries = await fsp.readdir(this.pagesDir, { withFileTypes: true });
+      } catch (err) {
+        if (err?.code === "ENOENT") return null;
+        throw err;
+      }
+      const onDisk = dirEntries
+        .filter((e) => e.isDirectory() && isSafeName(e.name))
+        .map((e) => e.name);
+      const names = onDisk.filter((name) => name === pageId || parentPageId(name) === pageId);
+      if (!names.includes(pageId)) return null;
+      try {
+        for (const name of names) {
+          await fsp.rm(path.join(this.pagesDir, name), { recursive: true, force: true });
+          this.pages.delete(name);
+        }
+      } finally {
+        this.broadcast();
+      }
+      return names;
+    })();
+    const done = op.finally(() => {
+      if (this.busy === done) this.busy = null;
+      if (this.queued) {
+        this.queued = false;
+        this.sync().catch(() => {});
+      }
+    });
+    this.busy = done;
+    return done;
   }
 
   async syncPage(pageId) {

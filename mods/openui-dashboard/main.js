@@ -222,18 +222,13 @@ export default class OpenUIDashboard extends View {
     this.focusedModalId = null;
     coordinator.subscribe(cx);
 
-    const initialProps = props() ?? {};
-    const initialMode = initialProps.mode ?? (initialProps.page ? "page" : "window");
-    const initialPage = coordinator.resolvePageId(initialProps.page, {
-      popout: initialMode === "window",
-    });
-    this.lastPropPage = initialMode === "window" ? initialPage ?? null : null;
+    const initialMode = p.mode ?? (p.page ? "page" : "window");
+    const initialWindowPage = initialMode === "window" && p.page ? String(p.page) : null;
+    this.lastPropPage = initialWindowPage;
     this.ownPaneId = null;
-    if (initialMode === "window" && initialPage) {
-      this.selectInWindow(initialPage);
-    }
-    if (initialPage && (initialMode === "page" || initialMode === "window") && !checking()) {
-      this.createComposerState(initialPage);
+    if (initialWindowPage) {
+      this.selectInWindow(initialWindowPage);
+      if (!checking()) this.createComposerState(initialWindowPage);
     }
 
     // Each view awaits coordinator changes on its own spawned taskCx so
@@ -1522,8 +1517,8 @@ export default class OpenUIDashboard extends View {
   }
 
   renderPageView(pageId, { inWindow = false, t = theme() } = {}) {
-    this.shownPage = pageId ?? null;
     const page = pageId ? coordinator.pages.get(pageId) : null;
+    this.shownPage = page ? page.pageId : null;
 
     if (!page) {
       const promptPath = `${appHome()}/mods/openui-dashboard/openui/PROMPT.md`;
@@ -2249,7 +2244,7 @@ export default class OpenUIDashboard extends View {
     const t = theme();
     const p = props() ?? {};
     const activeSpace = focused()?.space ?? (spaces() ?? []).find((s) => s.active)?.id ?? null;
-    const propPage = coordinator.resolvePageId(p.page, { popout: true });
+    const propPage = p.page ? String(p.page) : null;
     if (propPage && propPage !== this.lastPropPage) {
       this.lastPropPage = propPage;
       this.selectInWindow(propPage);
