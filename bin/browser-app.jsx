@@ -1393,8 +1393,8 @@ function DashboardApp() {
           </h2>
           <p className="od-modal-body">
             {clearModalPage.subCount > 0
-              ? `An agent is still active for this page. Clearing removes it and its ${clearModalPage.subCount} ${clearModalPage.subCount === 1 ? "sub-dashboard" : "sub-dashboards"} from disk.`
-              : "An agent is still active for this page. Clearing removes it from disk."}
+              ? `Clearing removes this dashboard and its ${clearModalPage.subCount} ${clearModalPage.subCount === 1 ? "sub-dashboard" : "sub-dashboards"} from disk. An agent can still write a new one.`
+              : "Clearing removes this dashboard from disk. An agent can still write a new one."}
           </p>
           <div className="od-modal-actions">
             <button
