@@ -587,6 +587,8 @@ class DashboardCoordinator {
     this.remotePagesRoots = new Map();
     // pageId (local or remote) -> last synced file-checksum fingerprint
     this.pageFingerprints = new Map();
+    this.pageSyncs = new Map(); // pageId -> its folder read in flight
+    this.dismissing = new Set(); // pageIds whose folder is being deleted
     this.ageTimer = null;
     this.syncDirty = false;
     // paneId -> pageId for every open mode:"page" pane (splits & standalone tabs),
@@ -1213,6 +1215,7 @@ class DashboardCoordinator {
       if (!isCurrent()) return false;
       const pageId = machine ? `${machine}/${dirName}` : dirName;
       present.add(pageId);
+      if (this.dismissing.has(pageId)) continue;
       const info = probe?.dirs.get(dirName) ?? null;
       const existing = this.pages.get(pageId);
       const { subName, terminalAddr } = parsePageId(pageId);
@@ -1392,8 +1395,18 @@ class DashboardCoordinator {
   // Authoritative full per-page read: inspects the folder directly on disk,
   // reads existing files strictly (a failed read aborts instead of pretending
   // the file is absent), applies waiting patches, and updates `this.pages`.
-  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
-    const isCurrent = () => this.syncAlive(gen);
+  async syncPageFolder(pageId, ...args) {
+    const sync = this.readPageFolder(pageId, ...args);
+    this.pageSyncs.set(pageId, sync);
+    try {
+      return await sync;
+    } finally {
+      if (this.pageSyncs.get(pageId) === sync) this.pageSyncs.delete(pageId);
+    }
+  }
+
+  async readPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
+    const isCurrent = () => this.syncAlive(gen) && !this.dismissing.has(pageId);
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
     const dir = `${baseRoot}/${dirName}`;
     const dirInfo = inspectedDir ?? (await io.inspectPageDir(dir));
@@ -1754,6 +1767,9 @@ class DashboardCoordinator {
     return [...this.pages.keys()].filter((id) => parentPageId(id) === pageId);
   }
 
+  // Page writes create missing folders, so a sync that already read this page
+  // could write it back after the delete. `dismissing` stops new syncs of the
+  // page; the delete waits for the one in flight.
   async dismissPage(pageId) {
     const page = this.pages.get(pageId);
     if (!page?.pageDir) return;
@@ -1762,13 +1778,23 @@ class DashboardCoordinator {
       const target = this.pages.get(id);
       if (!target?.pageDir) continue;
       targets.push(target);
+      this.dismissing.add(id);
       this.pages.delete(id);
       this.disposeRuntime(id);
       this.pageFingerprints.delete(id);
       if (this.isQueryPaused(id)) this.setQueryPaused(id, false);
     }
-    await Promise.all(targets.map((target) => this.makeIo(target.machine).rmDir(target.pageDir)));
     this.notifyAll();
+    await Promise.all(
+      targets.map(async (target) => {
+        try {
+          await this.pageSyncs.get(target.pageId)?.catch(() => {});
+          await this.makeIo(target.machine).rmDir(target.pageDir);
+        } finally {
+          this.dismissing.delete(target.pageId);
+        }
+      })
+    );
   }
 
   getIdleMs(page) {
