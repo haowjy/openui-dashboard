@@ -30,6 +30,7 @@ import {
   formatAnswers,
   formatDuration,
   isSafeName,
+  parentPageId,
   parseAnswersJsonl,
   parsePageId,
 } from "./core.js";
@@ -46,6 +47,7 @@ const MERMAID_SWEEP_MS = 60 * 1000;
 const AGE_TICK_MS = 60 * 1000;
 const SYNC_STALE_MS = 30 * 1000;
 const IO_TIMEOUT_MS = 8000;
+const PANE_ADOPT_MS = 250;
 const IMAGE_LOAD_STALE_MS = 30 * 1000;
 const IMAGE_RETRY_BASE_MS = 2000;
 const IMAGE_RETRY_MAX_MS = 60 * 1000;
@@ -586,6 +588,9 @@ class DashboardCoordinator {
     this.remotePagesRoots = new Map();
     // pageId (local or remote) -> last synced file-checksum fingerprint
     this.pageFingerprints = new Map();
+    this.pageSyncs = new Map(); // pageId -> its folder read in flight
+    this.dismissing = new Set(); // pageIds whose folder is being deleted
+    this.pendingSplits = new Set(); // pageIds awaiting the pane-adopt timer
     this.ageTimer = null;
     this.syncDirty = false;
     // paneId -> pageId for every open mode:"page" pane (splits & standalone tabs),
@@ -743,6 +748,7 @@ class DashboardCoordinator {
     this.activeSyncGen = null;
     this.syncActivityAt = 0;
     this.syncQueued = false;
+    this.pendingSplits.clear();
     if (this.watchHandle) {
       try {
         this.watchHandle.cancel();
@@ -828,7 +834,7 @@ class DashboardCoordinator {
     const hasQueries = (parsed?.queryStatements?.length ?? 0) > 0;
     // A pause belongs to this agent's run: a later agent in the same terminal starts unpaused.
     if (isEnded && this.isQueryPaused(pageId)) this.setQueryPaused(pageId, false);
-    if (!hasQueries || isEnded || !this.ownerCx || !this.isPageShown(pageId)) {
+    if (!this.pages.has(pageId) || !hasQueries || isEnded || !this.ownerCx || !this.isPageShown(pageId)) {
       this.disposeRuntime(pageId);
       return;
     }
@@ -1212,6 +1218,7 @@ class DashboardCoordinator {
       if (!isCurrent()) return false;
       const pageId = machine ? `${machine}/${dirName}` : dirName;
       present.add(pageId);
+      if (this.dismissing.has(pageId)) continue;
       const info = probe?.dirs.get(dirName) ?? null;
       const existing = this.pages.get(pageId);
       const { subName, terminalAddr } = parsePageId(pageId);
@@ -1244,6 +1251,7 @@ class DashboardCoordinator {
         if (live && existing.started != null) {
           const liveStarted = await this.getCreatedMs(terminalAddr, cx);
           if (!isCurrent()) return false;
+          if (this.dismissing.has(pageId) || this.pages.get(pageId) !== existing) continue;
           reusedId = liveStarted != null && liveStarted !== existing.started;
         }
         if (!endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
@@ -1391,8 +1399,18 @@ class DashboardCoordinator {
   // Authoritative full per-page read: inspects the folder directly on disk,
   // reads existing files strictly (a failed read aborts instead of pretending
   // the file is absent), applies waiting patches, and updates `this.pages`.
-  async syncPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
-    const isCurrent = () => this.syncAlive(gen);
+  async syncPageFolder(pageId, ...args) {
+    const sync = this.readPageFolder(pageId, ...args);
+    this.pageSyncs.set(pageId, sync);
+    try {
+      return await sync;
+    } finally {
+      if (this.pageSyncs.get(pageId) === sync) this.pageSyncs.delete(pageId);
+    }
+  }
+
+  async readPageFolder(pageId, liveTerms, cx, machine, baseRoot, io, inspectedDir, gen) {
+    const isCurrent = () => this.syncAlive(gen) && !this.dismissing.has(pageId);
     const { dirName, baseTerminal, subName, terminalAddr } = parsePageId(pageId);
     const dir = `${baseRoot}/${dirName}`;
     const dirInfo = inspectedDir ?? (await io.inspectPageDir(dir));
@@ -1748,15 +1766,39 @@ class DashboardCoordinator {
     }
   }
 
+  getSubpageIds(pageId) {
+    if (!pageId || parsePageId(pageId).subName) return [];
+    return [...this.pages.keys()].filter((id) => parentPageId(id) === pageId);
+  }
+
+  // Page writes create missing folders, so a sync that already read this page
+  // could write it back after the delete. `dismissing` stops new syncs of the
+  // page; the delete waits for the one in flight.
   async dismissPage(pageId) {
     const page = this.pages.get(pageId);
     if (!page?.pageDir) return;
-    const io = this.makeIo(page.machine);
-    this.disposeRuntime(pageId);
-    this.pages.delete(pageId);
-    this.pageFingerprints.delete(pageId);
-    await io.rmDir(page.pageDir);
+    const targets = [];
+    for (const id of [pageId, ...this.getSubpageIds(pageId)]) {
+      const target = this.pages.get(id);
+      if (!target?.pageDir) continue;
+      targets.push(target);
+      this.dismissing.add(id);
+      this.pages.delete(id);
+      this.disposeRuntime(id);
+      this.pageFingerprints.delete(id);
+      if (this.isQueryPaused(id)) this.setQueryPaused(id, false);
+    }
     this.notifyAll();
+    await Promise.all(
+      targets.map(async (target) => {
+        try {
+          await this.pageSyncs.get(target.pageId)?.catch(() => {});
+          await this.makeIo(target.machine).rmDir(target.pageDir);
+        } finally {
+          this.dismissing.delete(target.pageId);
+        }
+      })
+    );
   }
 
   getIdleMs(page) {
@@ -2028,15 +2070,21 @@ class DashboardCoordinator {
 
   // Resolve a `props.page` value to this window's coordinator pageId.
   // Herdr stores mod props verbatim in each machine's core doc (never
-  // machine-qualifying them), so panes/tabs store an unqualified dirName and
-  // resolve against the active space's machine here. Popout overlays are
-  // window-local and always pass the full pageId.
-  resolvePageId(rawPageId, { popout = false } = {}) {
+  // machine-qualifying them), so panes/tabs store an unqualified dirName.
+  // Resolve against the pane's own machine when adopted, else the active
+  // space's machine, which is right for any pane on screen. Don't guess from
+  // which pages exist: machines reuse terminal IDs, so a cleared page's pane
+  // would show another machine's page.
+  resolvePageId(rawPageId, { ownPaneId = null } = {}) {
     if (!rawPageId) return null;
     const raw = String(rawPageId);
-    if (popout) return raw;
     const { machine, dirName } = parsePageId(raw);
     if (!machine) {
+      if (ownPaneId) {
+        const slash = ownPaneId.indexOf("/");
+        const paneMachine = slash === -1 ? null : ownPaneId.slice(0, slash);
+        return paneMachine ? `${paneMachine}/${dirName}` : dirName;
+      }
       const allSpaces = spaces() ?? [];
       const activeSpaceId = focused()?.space ?? allSpaces.find((s) => s.active)?.id ?? null;
       const activeMachine = allSpaces.find((s) => s.id === activeSpaceId)?.machine ?? null;
@@ -2149,8 +2197,8 @@ class DashboardCoordinator {
     if (!source || !agent || source.tab === agent.tab) return;
     this.pagePanes.delete(sourcePaneId);
     this.persistPagePanes();
-    this.splitBesideAgent(pageId);
-    run("pane.close", { pane: sourcePaneId });
+    // Close last: the source view may own the timer the split waits on.
+    this.splitBesideAgent(pageId, () => run("pane.close", { pane: sourcePaneId }));
   }
 
   moveToTab(pageId, sourcePaneId) {
@@ -2204,7 +2252,13 @@ class DashboardCoordinator {
     const page = this.pages.get(pageId);
     if (!page) return;
     const allSpaces = spaces() ?? [];
-    const targetSpace = page.space || allSpaces.find((s) => s.active)?.id || null;
+    const pageMachine = page.machine ?? null;
+    const targetSpace =
+      page.space ||
+      allSpaces.find((s) => (s.machine ?? null) === pageMachine && s.active)?.id ||
+      allSpaces.find((s) => (s.machine ?? null) === pageMachine)?.id ||
+      allSpaces.find((s) => s.active)?.id ||
+      null;
     if (!targetSpace) return;
 
     const allPanes = panes() ?? [];
@@ -2236,7 +2290,7 @@ class DashboardCoordinator {
   }
 
   // Split this page beside its agent's terminal pane and focus it (or focus existing split).
-  splitBesideAgent(pageId) {
+  splitBesideAgent(pageId, onDone = () => {}) {
     const page = this.pages.get(pageId);
     if (!page?.ownPane) return;
     const allPanes = panes() ?? [];
@@ -2245,16 +2299,45 @@ class DashboardCoordinator {
     const existing = this.findPagePane(pageId, allPanes, (p) => p.tab === agentPane.tab);
     if (existing) {
       this.focusPagePane(existing);
+      onDone();
       return;
     }
     run("tab.select", { id: agentPane.tab });
     const { dirName } = parsePageId(pageId);
-    run("pane.split", {
-      pane: page.ownPane,
-      direction: "right",
-      mod: "openui-dashboard",
-      props: { mode: "page", page: dirName },
-    });
+    const split = () =>
+      run("pane.split", {
+        pane: page.ownPane,
+        direction: "right",
+        mod: "openui-dashboard",
+        props: { mode: "page", page: dirName },
+      });
+    // `knownPagePanes` is per-device, so another device may already have opened
+    // this split. Only the pane's own view knows which page it shows: with its
+    // tab selected, let it adopt the pane before deciding.
+    const untracked = allPanes.some(
+      (p) => p.tab === agentPane.tab && p.mod === "openui-dashboard" && !this.pagePanes.has(p.pane)
+    );
+    if (!untracked || !this.ownerCx) {
+      split();
+      onDone();
+      return;
+    }
+    if (this.pendingSplits.has(pageId)) return;
+    this.pendingSplits.add(pageId);
+    this.ownerCx.spawn(
+      async (taskCx) => {
+        try {
+          await taskCx.sleep(PANE_ADOPT_MS);
+          const opened = this.findPagePane(pageId, panes() ?? [], (p) => p.tab === agentPane.tab);
+          if (opened) this.focusPagePane(opened);
+          else split();
+          onDone();
+        } finally {
+          this.pendingSplits.delete(pageId);
+        }
+      },
+      { owner: null }
+    );
   }
 
   // Return pages grouped by space, ordered: waiting (stopped before working) first.

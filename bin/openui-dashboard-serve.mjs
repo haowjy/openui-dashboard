@@ -22,6 +22,7 @@ import {
   applyPatches,
   formatDuration,
   isSafeName,
+  parentPageId,
   parseAnswersJsonl,
 } from "../mods/openui-dashboard/core.js";
 
@@ -320,44 +321,88 @@ class StandaloneStore {
     const { library, componentSignatures } = createOpenUIHerdrLibrary(this.ui, config);
     this.componentSignatures = componentSignatures;
     this.parser = this.ui.createParser(library.toJSONSchema(), "Stack");
-    this.syncing = false;
+    this.busy = null; // exclusive disk op (sync or clear) in flight
     this.queued = false;
   }
 
-  async sync() {
-    if (this.syncing) {
+  sync() {
+    if (this.busy) {
       this.queued = true;
-      return;
+      return this.busy;
     }
-    this.syncing = true;
-    try {
-      await fsp.mkdir(this.pagesDir, { recursive: true });
-      const entries = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
-        .filter((e) => e.isDirectory() && isSafeName(e.name))
-        .map((e) => e.name)
-        .sort();
-
-      const present = new Set(entries);
-      let changed = false;
-      for (const id of [...this.pages.keys()]) {
-        if (!present.has(id)) {
-          this.pages.delete(id);
-          changed = true;
-        }
-      }
-
-      for (const pageId of entries) {
-        if (await this.syncPage(pageId)) changed = true;
-      }
-
-      if (changed) this.broadcast();
-    } finally {
-      this.syncing = false;
+    const op = this.runSync().finally(() => {
+      if (this.busy === op) this.busy = null;
       if (this.queued) {
         this.queued = false;
-        this.sync();
+        this.sync().catch(() => {});
+      }
+    });
+    this.busy = op;
+    return op;
+  }
+
+  async runSync() {
+    await fsp.mkdir(this.pagesDir, { recursive: true });
+    const entries = (await fsp.readdir(this.pagesDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && isSafeName(e.name))
+      .map((e) => e.name)
+      .sort();
+
+    const present = new Set(entries);
+    let changed = false;
+    for (const id of [...this.pages.keys()]) {
+      if (!present.has(id)) {
+        this.pages.delete(id);
+        changed = true;
       }
     }
+
+    for (const pageId of entries) {
+      if (await this.syncPage(pageId)) changed = true;
+    }
+
+    if (changed) this.broadcast();
+  }
+
+  // Delete a page folder and, for a main page, its sub-dashboards. Returns the
+  // cleared names, or null if there is no such page. Serialized with sync() on
+  // `this.busy` so a patch write can't recreate a folder being removed.
+  async clear(pageId) {
+    while (this.busy) {
+      await this.busy.catch(() => {});
+    }
+    const op = (async () => {
+      let dirEntries;
+      try {
+        dirEntries = await fsp.readdir(this.pagesDir, { withFileTypes: true });
+      } catch (err) {
+        if (err?.code === "ENOENT") return null;
+        throw err;
+      }
+      const onDisk = dirEntries
+        .filter((e) => e.isDirectory() && isSafeName(e.name))
+        .map((e) => e.name);
+      const names = onDisk.filter((name) => name === pageId || parentPageId(name) === pageId);
+      if (!names.includes(pageId)) return null;
+      try {
+        for (const name of names) {
+          await fsp.rm(path.join(this.pagesDir, name), { recursive: true, force: true });
+          this.pages.delete(name);
+        }
+      } finally {
+        this.broadcast();
+      }
+      return names;
+    })();
+    const done = op.finally(() => {
+      if (this.busy === done) this.busy = null;
+      if (this.queued) {
+        this.queued = false;
+        this.sync().catch(() => {});
+      }
+    });
+    this.busy = done;
+    return done;
   }
 
   async syncPage(pageId) {
@@ -406,7 +451,12 @@ class StandaloneStore {
     }
 
     if (metaDirty) {
-      await fsp.writeFile(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+      try {
+        await fsp.writeFile(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+      } catch (err) {
+        if (err?.code === "ENOENT") return this.pages.delete(pageId);
+        throw err;
+      }
     }
 
     const answersRaw = (await readTextSafe(path.join(dir, "answers.jsonl"))) ?? "";
@@ -628,6 +678,9 @@ const INDEX_HTML = `<!doctype html>
     flex: none;
   }
   .od-page-hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     font-size: 11px;
     color: var(--openui-text-neutral-secondary, #646974);
     flex: none;
@@ -894,10 +947,57 @@ const INDEX_HTML = `<!doctype html>
   .od-btn-accent:hover:not(:disabled) {
     opacity: 0.9;
   }
+  .od-btn-danger {
+    background: var(--openui-text-danger-primary, #dc2626);
+    border-color: var(--openui-text-danger-primary, #dc2626);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .od-btn-danger:hover:not(:disabled) {
+    opacity: 0.9;
+  }
   .od-back-btn {
     height: 24px;
     padding: 0 8px;
     font-size: 11px;
+  }
+  .od-hdr-clear-btn {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .od-modal::backdrop {
+    background: rgba(0, 0, 0, 0.35);
+  }
+  .od-modal {
+    width: min(400px, calc(100% - 32px));
+    background: var(--openui-foreground, #ffffff);
+    border: 1px solid color-mix(in srgb, var(--openui-text-neutral-primary, #18181b) 14%, transparent);
+    border-radius: 10px;
+    padding: 16px;
+    box-shadow: var(--openui-shadow-l, 0 12px 32px rgba(0, 0, 0, 0.18));
+  }
+  .od-modal[open] {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .od-modal-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--openui-text-neutral-primary, #18181b);
+  }
+  .od-modal-body {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--openui-text-neutral-secondary, #646974);
+  }
+  .od-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
   /* Visual indicator for staged OpenUI buttons */
   .od-btn-staged {
@@ -1103,15 +1203,19 @@ waiting answers, sub-dashboards, dashboard:// links), then exits.`);
         return;
       }
 
-      if (url.pathname === "/api/query") {
-        const reply = (status, body) => {
-          res.writeHead(status, {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          });
-          res.end(JSON.stringify(body));
-        };
-        if (req.method !== "POST") return reply(405, { error: "Use POST" });
+      const replyJson = (status, body) => {
+        res.writeHead(status, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify(body));
+      };
+
+      const checkMutatingRequest = (label) => {
+        if (req.method !== "POST") {
+          replyJson(405, { error: "Use POST" });
+          return false;
+        }
         const port = server.address().port;
         const hosts = isLoopbackHost ? ["localhost", "127.0.0.1", "::1"] : [opts.host];
         const sameOrigin = hosts.some((host) => {
@@ -1119,37 +1223,65 @@ waiting answers, sub-dashboards, dashboard:// links), then exits.`);
           const own = new URL(`http://${name}:${port}`);
           return req.headers.host?.toLowerCase() === own.host && req.headers.origin === own.origin;
         });
-        if (!sameOrigin) return reply(403, { error: "Queries require the dashboard's own origin" });
-        if (req.headers["content-type"]?.split(";")[0] !== "application/json") {
-          return reply(415, { error: "Expected application/json" });
+        if (!sameOrigin) {
+          replyJson(403, { error: `${label} require the dashboard's own origin` });
+          return false;
         }
+        if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+          replyJson(415, { error: "Expected application/json" });
+          return false;
+        }
+        return true;
+      };
+
+      if (url.pathname === "/api/query") {
+        if (!checkMutatingRequest("Queries")) return;
         try {
           const body = await readJsonBody(req);
           const { pageId, statementId } = body ?? {};
           if (!isSafeName(pageId) || !isSafeName(statementId) || Object.keys(body).length !== 2) {
-            return reply(400, { error: "Expected pageId and statementId" });
+            return replyJson(400, { error: "Expected pageId and statementId" });
           }
-          if (!store.pages.has(pageId)) return reply(404, { error: "Unknown page" });
+          if (!store.pages.has(pageId)) return replyJson(404, { error: "Unknown page" });
           const [source, metadata] = await Promise.all([
             readPageFile(pagesDir, pageId, "page.oui"),
             readPageFile(pagesDir, pageId, "meta.json"),
           ]);
-          if (!source || !metadata) return reply(404, { error: "Unknown page" });
+          if (!source || !metadata) return replyJson(404, { error: "Unknown page" });
           const meta = JSON.parse(metadata.toString());
-          if (meta.ended) return reply(403, { error: "Page has ended" });
+          if (meta.ended) return replyJson(403, { error: "Page has ended" });
           const parsed = store.parser.parse(source.toString());
           const query = parsed.queryStatements?.find((q) => q.statementId === statementId);
           const call = query && literalQueryCall(query, store.ui);
           if (!parsed.root || parsed.meta.errors.length || parsed.meta.unresolved.length || !call) {
-            return reply(404, { error: "No literal Query with that statement name" });
+            return replyJson(404, { error: "No literal Query with that statement name" });
           }
           if (meta.cwd != null && (typeof meta.cwd !== "string" || !path.isAbsolute(meta.cwd))) {
-            return reply(400, { error: "Expected an absolute cwd in page metadata" });
+            return replyJson(400, { error: "Expected an absolute cwd in page metadata" });
           }
           const result = await executeQueryTool(store, meta.cwd ?? process.cwd(), call);
-          return reply(200, { result });
+          return replyJson(200, { result });
         } catch (err) {
-          return reply(400, { error: String(err?.message ?? err) });
+          return replyJson(400, { error: String(err?.message ?? err) });
+        }
+      }
+
+      if (url.pathname === "/api/clear") {
+        if (!checkMutatingRequest("Clears")) return;
+        try {
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return replyJson(400, { error: "Expected pageId" });
+          }
+          const { pageId } = body;
+          if (Object.keys(body).length !== 1 || !isSafeName(pageId)) {
+            return replyJson(400, { error: "Expected pageId" });
+          }
+          const cleared = await store.clear(pageId);
+          if (!cleared) return replyJson(404, { error: "Unknown page" });
+          return replyJson(200, { cleared });
+        } catch (err) {
+          return replyJson(400, { error: String(err?.message ?? err) });
         }
       }
 

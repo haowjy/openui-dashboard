@@ -567,6 +567,9 @@ function DashboardApp() {
   const [dockOpenByPage, setDockOpenByPage] = useState(() => new Map()); // pageId -> boolean
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedAnswers, setCopiedAnswers] = useState(false);
+  const [clearModalPage, setClearModalPage] = useState(null); // { pageId, subCount }
+  const [clearingPageId, setClearingPageId] = useState(null);
+  const [clearError, setClearError] = useState(null);
 
   // Live parsed analysis per page (updated from Renderer's onParseResult or server fallback)
   const [analysisByPage, setAnalysisByPage] = useState(() => new Map());
@@ -576,6 +579,8 @@ function DashboardApp() {
   const composerRef = useRef(null);
   const selectedRowRef = useRef(null);
   const copiedTimerRef = useRef(null);
+  const clearModalRef = useRef(null);
+  const clearConfirmRef = useRef(null);
 
   // Sync dark/light class on documentElement for shell chrome CSS
   useEffect(() => {
@@ -983,6 +988,86 @@ function DashboardApp() {
     });
   };
 
+  const deletePageState = useCallback((pageIds) => {
+    const ids = new Set(pageIds);
+    const pruneMap = (prev) => {
+      let changed = false;
+      const next = new Map(prev);
+      for (const id of ids) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    };
+    setStagedByPage(pruneMap);
+    setDetailsByPage(pruneMap);
+    setNoteByPage(pruneMap);
+    setComposerTargetByPage(pruneMap);
+    setDockOpenByPage(pruneMap);
+    setAnalysisByPage(pruneMap);
+    for (const id of ids) {
+      prevFormSnapshotsRef.current.delete(id);
+      snapshotsRef.current.delete(id);
+    }
+  }, []);
+
+  const performClearPage = useCallback(
+    async (targetPageId) => {
+      if (!targetPageId || clearingPageId) return;
+      setClearingPageId(targetPageId);
+      setClearError(null);
+      try {
+        const res = await fetch("/api/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pageId: targetPageId }),
+        });
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {}
+        if (!res.ok) {
+          throw new Error(body?.error || `Failed to clear dashboard (${res.status})`);
+        }
+        const cleared = Array.isArray(body?.cleared) && body.cleared.length > 0
+          ? body.cleared
+          : [targetPageId];
+        deletePageState(cleared);
+        setClearModalPage(null);
+        await refresh();
+      } catch (err) {
+        setClearModalPage(null);
+        setClearError(String(err?.message || err || "Failed to clear dashboard"));
+      } finally {
+        setClearingPageId(null);
+      }
+    },
+    [clearingPageId, deletePageState, refresh],
+  );
+
+  const handleClearPageClick = () => {
+    if (!page || clearingPageId) return;
+    setClearError(null);
+    if (page.ended) {
+      performClearPage(page.pageId);
+      return;
+    }
+    const subCount = !parentPageId(page.pageId)
+      ? (data.pages || []).filter((p) => parentPageId(p.pageId) === page.pageId).length
+      : 0;
+    setClearModalPage({ pageId: page.pageId, subCount });
+  };
+
+  useEffect(() => {
+    setClearError(null);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!clearModalPage) return;
+    // showModal keeps focus inside and hands it back on close.
+    clearModalRef.current?.showModal();
+    clearConfirmRef.current?.focus();
+  }, [clearModalPage]);
+
   const handleCopy = async () => {
     if (!page) return;
     const pageDir = data.pagesDir ? `${data.pagesDir}/${page.pageId}` : "";
@@ -1110,11 +1195,24 @@ function DashboardApp() {
                   </span>
                   <span className="od-page-hdr-tid">{page.pageId}</span>
                 </div>
-                <span className="od-page-hdr-right">updated {ageStr(page.updated_at)}</span>
+                <div className="od-page-hdr-right">
+                  <span>updated {ageStr(page.updated_at)}</span>
+                  <button
+                    type="button"
+                    className="od-btn od-btn-ghost od-hdr-clear-btn"
+                    title="Clear dashboard"
+                    aria-label="Clear dashboard"
+                    disabled={clearingPageId === page.pageId}
+                    onClick={handleClearPageClick}
+                  >
+                    {clearingPageId === page.pageId ? "Clearing…" : "Clear"}
+                  </button>
+                </div>
               </header>
 
               <div className="od-page-scroll">
                 <div className="od-page-inner">
+                  {clearError && <div className="od-err-box">{clearError}</div>}
                   {page.errorText && <div className="od-err-box">{page.errorText}</div>}
                   {page.source && (
                     <DashboardPageContext.Provider value={pageContextValue}>
@@ -1269,6 +1367,56 @@ function DashboardApp() {
           )}
         </main>
       </div>
+      {clearModalPage && (
+        <dialog
+          ref={clearModalRef}
+          className="od-modal"
+          aria-labelledby="od-clear-modal-title"
+          onCancel={(e) => {
+            if (clearingPageId) e.preventDefault();
+          }}
+          onClose={() => setClearModalPage(null)}
+          onKeyDown={(e) => {
+            // The Enter that opened this dialog, still held, must not confirm it.
+            if (e.key === "Enter" && e.repeat) e.preventDefault();
+          }}
+          onClick={(e) => {
+            if (e.target !== e.currentTarget || clearingPageId) return;
+            const r = e.currentTarget.getBoundingClientRect();
+            const inside =
+              e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+            if (!inside) e.currentTarget.close();
+          }}
+        >
+          <h2 id="od-clear-modal-title" className="od-modal-title">
+            Clear dashboard?
+          </h2>
+          <p className="od-modal-body">
+            {clearModalPage.subCount > 0
+              ? `Clearing removes this dashboard and its ${clearModalPage.subCount} ${clearModalPage.subCount === 1 ? "sub-dashboard" : "sub-dashboards"} from disk. An agent can still write a new one.`
+              : "Clearing removes this dashboard from disk. An agent can still write a new one."}
+          </p>
+          <div className="od-modal-actions">
+            <button
+              type="button"
+              className="od-btn od-btn-ghost"
+              disabled={Boolean(clearingPageId)}
+              onClick={() => clearModalRef.current?.close()}
+            >
+              Cancel
+            </button>
+            <button
+              ref={clearConfirmRef}
+              type="button"
+              className="od-btn od-btn-danger"
+              disabled={Boolean(clearingPageId)}
+              onClick={() => performClearPage(clearModalPage.pageId)}
+            >
+              {clearingPageId ? "Clearing…" : "Clear"}
+            </button>
+          </div>
+        </dialog>
+      )}
     </ThemeProvider>
   );
 }
