@@ -954,7 +954,7 @@ export default class OpenUIDashboard extends View {
         mod: "openui-dashboard",
         kind: "dialog",
         width: 380,
-        height: 170,
+        height: 190,
         props: { mode: "confirm-clear", page: page.pageId },
       });
       return;
@@ -997,7 +997,7 @@ export default class OpenUIDashboard extends View {
     const subCount = coordinator.getSubpageIds(page.pageId).length;
     const subText =
       subCount > 0 ? ` and ${subCount} ${subCount === 1 ? "sub-dashboard" : "sub-dashboards"}` : "";
-    const detail = `An agent is still active for this pane. Clearing removes the current page${subText} from disk; the agent can write a new page on its next patch.`;
+    const detail = `An agent is still active for this page. Clearing removes it${subText} from disk. The agent can still write a new one.`;
 
     const btn = (id, label, bg, fg, border, onClick, { bold = false } = {}) =>
       div()
