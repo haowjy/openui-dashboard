@@ -47,6 +47,7 @@ const MERMAID_SWEEP_MS = 60 * 1000;
 const AGE_TICK_MS = 60 * 1000;
 const SYNC_STALE_MS = 30 * 1000;
 const IO_TIMEOUT_MS = 8000;
+const PANE_ADOPT_MS = 250;
 const IMAGE_LOAD_STALE_MS = 30 * 1000;
 const IMAGE_RETRY_BASE_MS = 2000;
 const IMAGE_RETRY_MAX_MS = 60 * 1000;
@@ -2068,8 +2069,10 @@ class DashboardCoordinator {
   // Herdr stores mod props verbatim in each machine's core doc (never
   // machine-qualifying them), so panes/tabs store an unqualified dirName.
   // Resolve against the pane's own machine when adopted, else the active
-  // space's machine (with a unique dirName fallback before adoption). Popout
-  // overlays are window-local and always pass the full pageId.
+  // space's machine, which is right for any pane on screen. Don't guess from
+  // which pages exist: machines reuse terminal IDs, so a cleared page's pane
+  // would show another machine's page. Popout overlays are window-local and
+  // always pass the full pageId.
   resolvePageId(rawPageId, { popout = false, ownPaneId = null } = {}) {
     if (!rawPageId) return null;
     const raw = String(rawPageId);
@@ -2084,20 +2087,7 @@ class DashboardCoordinator {
       const allSpaces = spaces() ?? [];
       const activeSpaceId = focused()?.space ?? allSpaces.find((s) => s.active)?.id ?? null;
       const activeMachine = allSpaces.find((s) => s.id === activeSpaceId)?.machine ?? null;
-      const candidate = activeMachine ? `${activeMachine}/${dirName}` : dirName;
-      if (this.pages.has(candidate)) return candidate;
-      let uniqueMatch = null;
-      for (const id of this.pages.keys()) {
-        if (parsePageId(id).dirName === dirName) {
-          if (uniqueMatch !== null) {
-            uniqueMatch = null;
-            break;
-          }
-          uniqueMatch = id;
-        }
-      }
-      if (uniqueMatch !== null) return uniqueMatch;
-      return candidate;
+      return activeMachine ? `${activeMachine}/${dirName}` : dirName;
     }
     if (this.pages.has(raw)) return raw;
     // Backwards-compat: if a remote Herdr wrote a machine-qualified pageId
@@ -2206,8 +2196,8 @@ class DashboardCoordinator {
     if (!source || !agent || source.tab === agent.tab) return;
     this.pagePanes.delete(sourcePaneId);
     this.persistPagePanes();
-    this.splitBesideAgent(pageId);
-    run("pane.close", { pane: sourcePaneId });
+    // Close last: the source view may own the timer the split waits on.
+    this.splitBesideAgent(pageId, () => run("pane.close", { pane: sourcePaneId }));
   }
 
   moveToTab(pageId, sourcePaneId) {
@@ -2299,7 +2289,7 @@ class DashboardCoordinator {
   }
 
   // Split this page beside its agent's terminal pane and focus it (or focus existing split).
-  splitBesideAgent(pageId) {
+  splitBesideAgent(pageId, onDone = () => {}) {
     const page = this.pages.get(pageId);
     if (!page?.ownPane) return;
     const allPanes = panes() ?? [];
@@ -2308,35 +2298,39 @@ class DashboardCoordinator {
     const existing = this.findPagePane(pageId, allPanes, (p) => p.tab === agentPane.tab);
     if (existing) {
       this.focusPagePane(existing);
+      onDone();
       return;
-    }
-    // `knownPagePanes` is per-device: if another device already opened a split
-    // beside this single-terminal agent, adopt and focus it instead of splitting
-    // a duplicate.
-    const terminalCount = allPanes.filter((p) => p.tab === agentPane.tab && p.terminal).length;
-    if (terminalCount === 1) {
-      const untracked = allPanes.filter(
-        (p) =>
-          p.tab === agentPane.tab &&
-          p.mod === "openui-dashboard" &&
-          (!this.pagePanes.has(p.pane) || this.pagePanes.get(p.pane) === pageId)
-      );
-      if (untracked.length === 1) {
-        const adopted = untracked[0];
-        this.pagePanes.set(adopted.pane, pageId);
-        this.persistPagePanes();
-        this.focusPagePane(adopted);
-        return;
-      }
     }
     run("tab.select", { id: agentPane.tab });
     const { dirName } = parsePageId(pageId);
-    run("pane.split", {
-      pane: page.ownPane,
-      direction: "right",
-      mod: "openui-dashboard",
-      props: { mode: "page", page: dirName },
-    });
+    const split = () =>
+      run("pane.split", {
+        pane: page.ownPane,
+        direction: "right",
+        mod: "openui-dashboard",
+        props: { mode: "page", page: dirName },
+      });
+    // `knownPagePanes` is per-device, so another device may already have opened
+    // this split. Only the pane's own view knows which page it shows: with its
+    // tab selected, let it adopt the pane before deciding.
+    const untracked = allPanes.some(
+      (p) => p.tab === agentPane.tab && p.mod === "openui-dashboard" && !this.pagePanes.has(p.pane)
+    );
+    if (!untracked || !this.ownerCx) {
+      split();
+      onDone();
+      return;
+    }
+    this.ownerCx.spawn(
+      async (taskCx) => {
+        await taskCx.sleep(PANE_ADOPT_MS);
+        const opened = this.findPagePane(pageId, panes() ?? [], (p) => p.tab === agentPane.tab);
+        if (opened) this.focusPagePane(opened);
+        else split();
+        onDone();
+      },
+      { owner: null }
+    );
   }
 
   // Return pages grouped by space, ordered: waiting (stopped before working) first.
