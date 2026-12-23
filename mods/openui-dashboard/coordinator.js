@@ -46,6 +46,7 @@ const MERMAID_IDLE_MS = 30 * 60 * 1000;
 const MERMAID_SWEEP_MS = 60 * 1000;
 const AGE_TICK_MS = 60 * 1000;
 const SYNC_STALE_MS = 30 * 1000;
+const POLL_MS = 2000;
 const IO_TIMEOUT_MS = 8000;
 const PANE_ADOPT_MS = 250;
 const IMAGE_LOAD_STALE_MS = 30 * 1000;
@@ -648,22 +649,24 @@ class DashboardCoordinator {
     return `${appHome()}/data/pages`;
   }
 
+  // One view, the owner, runs the sync for every view. Herdr ties a timer or task
+  // to the view whose code is running when it starts, not to the `cx` it is called
+  // on, so each view takes ownership from its own timer.
   subscribe(cx) {
     this.subscribers.add(cx);
-    if (!checking() && !this.ownerCx) {
-      this.startOwner(cx);
-    }
+    if (checking()) return;
+    const claim = () => {
+      if (!this.ownerCx && this.subscribers.has(cx)) this.startOwner(cx);
+    };
+    claim();
+    cx.timer.every(POLL_MS, claim);
   }
 
+  // Runs inside the closing view's close(), so it must not start the next owner:
+  // that owner's timers would stop with this view, and syncing with them.
   unsubscribe(cx) {
     this.subscribers.delete(cx);
-    if (this.ownerCx === cx) {
-      this.stopOwner();
-      const next = this.subscribers.values().next().value ?? null;
-      if (next && !checking()) {
-        this.startOwner(next);
-      }
-    }
+    if (this.ownerCx === cx) this.stopOwner();
   }
 
   waitForChange(lastVersion) {
@@ -727,7 +730,7 @@ class DashboardCoordinator {
       }
     });
 
-    this.pollTimer = cx.timer.every(2000, () => {
+    this.pollTimer = cx.timer.every(POLL_MS, () => {
       if (this.ownerCx === cx) {
         this.sweepMermaidCache(cx);
         this.requestSync(cx);
