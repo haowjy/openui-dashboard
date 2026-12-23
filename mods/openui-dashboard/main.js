@@ -1118,7 +1118,7 @@ export default class OpenUIDashboard extends View {
     if (!page.ended && page.ownPane) {
       menu.child(
         menuItem("ctx-split", "split", "Open beside agent", () => {
-          coordinator.splitBesideAgent(page.pageId);
+          coordinator.splitBesideAgent(page.pageId, this.cx);
         })
       );
     }
@@ -1474,7 +1474,7 @@ export default class OpenUIDashboard extends View {
           }
           cx.notify();
         } else {
-          coordinator.openPageDefault(page.pageId);
+          coordinator.openPageDefault(page.pageId, this.cx);
         }
       })
       .child(header);
@@ -1627,7 +1627,7 @@ export default class OpenUIDashboard extends View {
                     this.selectInWindow(parentId);
                     cx?.notify();
                   } else {
-                    coordinator.openPageDefault(parentId);
+                    coordinator.openPageDefault(parentId, this.cx);
                   }
                 },
                 t,
@@ -1742,7 +1742,7 @@ export default class OpenUIDashboard extends View {
                 `attach-agent-${page.pageId}`,
                 "split",
                 "Attach beside agent",
-                () => coordinator.attachBesideAgent(page.pageId, this.ownPaneId),
+                () => coordinator.attachBesideAgent(page.pageId, this.ownPaneId, this.cx),
                 t
               )
             )
@@ -1884,7 +1884,7 @@ export default class OpenUIDashboard extends View {
               if (dst.subName && dst.terminalAddr === src.terminalAddr) {
                 coordinator.popOutPage(targetId);
               } else {
-                coordinator.openPageDefault(targetId);
+                coordinator.openPageDefault(targetId, this.cx);
               }
             }
             return;

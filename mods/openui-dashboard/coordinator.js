@@ -2191,7 +2191,7 @@ class DashboardCoordinator {
   }
 
   // Don't match by title or location: another dashboard may share the tab.
-  attachBesideAgent(pageId, sourcePaneId) {
+  attachBesideAgent(pageId, sourcePaneId, cx) {
     const page = this.pages.get(pageId);
     if (!page?.ownPane || !sourcePaneId || this.pagePanes.get(sourcePaneId) !== pageId) return;
     const allPanes = panes() ?? [];
@@ -2201,7 +2201,7 @@ class DashboardCoordinator {
     this.pagePanes.delete(sourcePaneId);
     this.persistPagePanes();
     // Close last: the source view may own the timer the split waits on.
-    this.splitBesideAgent(pageId, () => run("pane.close", { pane: sourcePaneId }));
+    this.splitBesideAgent(pageId, cx, () => run("pane.close", { pane: sourcePaneId }));
   }
 
   moveToTab(pageId, sourcePaneId) {
@@ -2235,7 +2235,7 @@ class DashboardCoordinator {
 
   // Default sidebar click: focus already-open split/tab first; otherwise split
   // beside the live agent (or open a tab if the agent has no live pane).
-  openPageDefault(pageId) {
+  openPageDefault(pageId, cx) {
     const page = this.pages.get(pageId);
     if (!page) return;
     const existing = this.findPagePane(pageId, panes() ?? []);
@@ -2244,7 +2244,7 @@ class DashboardCoordinator {
       return;
     }
     if (!page.ended && page.ownPane) {
-      this.splitBesideAgent(pageId);
+      this.splitBesideAgent(pageId, cx);
       return;
     }
     this.openPageTab(pageId);
@@ -2293,7 +2293,7 @@ class DashboardCoordinator {
   }
 
   // Split this page beside its agent's terminal pane and focus it (or focus existing split).
-  splitBesideAgent(pageId, onDone = () => {}) {
+  splitBesideAgent(pageId, cx, onDone = () => {}) {
     const page = this.pages.get(pageId);
     if (!page?.ownPane) return;
     const allPanes = panes() ?? [];
@@ -2320,14 +2320,14 @@ class DashboardCoordinator {
     const untracked = allPanes.some(
       (p) => p.tab === agentPane.tab && p.mod === "openui-dashboard" && !this.pagePanes.has(p.pane)
     );
-    if (!untracked || !this.ownerCx) {
+    if (!untracked) {
       split();
       onDone();
       return;
     }
     if (this.pendingSplits.has(pageId)) return;
     this.pendingSplits.add(pageId);
-    this.ownerCx.spawn(
+    cx.spawn(
       async (taskCx) => {
         try {
           await taskCx.sleep(PANE_ADOPT_MS);
