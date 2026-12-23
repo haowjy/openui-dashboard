@@ -1092,7 +1092,7 @@ export default class OpenUIDashboard extends View {
         .cursor_pointer()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
-          close();
+          if (!opts.closesItself) close();
           onRun(cx);
         })
         .child(modIcon(iconName, 14, opts.danger ? t.blocked : t.muted))
@@ -1117,9 +1117,14 @@ export default class OpenUIDashboard extends View {
 
     if (!page.ended && page.ownPane) {
       menu.child(
-        menuItem("ctx-split", "split", "Open beside agent", () => {
-          coordinator.splitBesideAgent(page.pageId, this.cx);
-        })
+        // The split may wait on this view's timer, so close the menu after it.
+        menuItem(
+          "ctx-split",
+          "split",
+          "Open beside agent",
+          () => coordinator.splitBesideAgent(page.pageId, this.cx, close),
+          { closesItself: true }
+        )
       );
     }
     menu.child(
