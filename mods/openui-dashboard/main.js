@@ -4,7 +4,7 @@ import { appHome, checking, closeOverlay, focused, layout, openOverlay, props, r
 import { coordinator } from "./coordinator.js";
 import { formatDuration, parentPageId, parseDashboardLink, parsePageId } from "./core.js";
 import { keepPress, windowFrame, windowSize } from "./window-frame.js";
-import { RADIUS, TYPE, renderOpenUI } from "./openui-herdr-js/index.js";
+import { RADIUS, TYPE, TextSelection, renderOpenUI, selectable } from "./openui-herdr-js/index.js";
 
 function appIcon(program, size, t) {
   if (!program?.icon) return null;
@@ -213,8 +213,8 @@ export default class OpenUIDashboard extends View {
     }
     // View-owned GPUI text editors (both composer and Form inputs) so closing
     // another view never releases an entity this view still renders.
-    this.textStates = new Map(); // key -> { state, resetSeq? }
-    this.focusedTextKeys = new Set();
+    this.textStates = new Map(); // key -> { state, focused, … }
+    this.textSelection = new TextSelection();
     this.pendingText = new Set();
     this.pendingFieldSpecs = new Map();
     this.focusHandles = new Map(); // control id -> FocusHandle
@@ -333,11 +333,10 @@ export default class OpenUIDashboard extends View {
     state.on("change", () => {
       coordinator.setComposerNote(pageId, state.value());
     });
-    this.textStates.set(key, {
-      state,
-      isComposer: true,
-      pageId,
-    });
+    const entry = { state, isComposer: true, pageId, focused: false };
+    state.on("focus", () => { entry.focused = true; });
+    state.on("blur", () => { entry.focused = false; });
+    this.textStates.set(key, entry);
   }
 
   getViewComposerState(pageId) {
@@ -369,7 +368,6 @@ export default class OpenUIDashboard extends View {
     if (existing) {
       if (existing.kind !== wantKind) {
         this.textStates.delete(key);
-        this.focusedTextKeys.delete(key);
         try {
           existing.state.release?.();
         } catch {}
@@ -430,6 +428,7 @@ export default class OpenUIDashboard extends View {
           step,
           rows,
           isComposer: false,
+          focused: false,
           pageId,
           formKey,
           fieldName,
@@ -459,11 +458,11 @@ export default class OpenUIDashboard extends View {
           else this.setViewFormField(pageId, formKey, fieldName, val, { focusComposer: false });
         });
         state.on("focus", (_e, evCx) => {
-          this.focusedTextKeys.add(key);
+          entry.focused = true;
           evCx?.notify();
         });
         state.on("blur", (_e, evCx) => {
-          this.focusedTextKeys.delete(key);
+          entry.focused = false;
           evCx?.notify();
         });
         this.textStates.set(key, entry);
@@ -529,7 +528,6 @@ export default class OpenUIDashboard extends View {
       }
       if (!keep) {
         this.textStates.delete(key);
-        this.focusedTextKeys.delete(key);
         try {
           entry.state.release?.();
         } catch {}
@@ -642,9 +640,27 @@ export default class OpenUIDashboard extends View {
 
   render(cx) {
     this.shownPage = null; // set by renderPageView
-    const el = this.renderMode(cx);
+    const el = this.textSelection
+      .collect(() => this.renderMode(cx))
+      .on_key_down((e, evCx) => {
+        if (e.keystroke === "ctrl-shift-c") this.copySelection(evCx);
+      });
     if (!checking()) coordinator.showPage(this, this.shownPage);
     return el;
+  }
+
+  // The terminal's copy key, which people press here too. herdr binds it only
+  // while a terminal has focus; ctrl-c (cmd-c) already works in all text.
+  copySelection(cx) {
+    const field = [...this.textStates.values()].find((entry) => entry.focused);
+    let text = this.textSelection.text();
+    if (field) {
+      const { start, end } = field.state.selected_range();
+      text = field.masked ? "" : field.state.value().slice(start, end);
+    }
+    if (!text) return;
+    cx.stop_propagation();
+    cx.write_to_clipboard(text);
   }
 
   renderMode(cx) {
@@ -1709,7 +1725,12 @@ export default class OpenUIDashboard extends View {
           div()
             .text_size(TYPE.sm)
             .text_color(t.muted)
-            .child(TextView.markdown(`empty-path-${pageId || "none"}`, `OpenUI prompt: \`${promptPath}\``).selectable(true))
+            .child(
+              selectable(
+                `empty-path-${pageId || "none"}`,
+                TextView.markdown(`empty-path-${pageId || "none"}`, `OpenUI prompt: \`${promptPath}\``)
+              )
+            )
         )
         .child(
           div()
@@ -2067,7 +2088,7 @@ export default class OpenUIDashboard extends View {
         getTextState: (formKey, fieldName, spec) =>
           this.getViewFieldState(page.pageId, formKey, fieldName, spec),
         isTextFocused: (formKey, fieldName) =>
-          this.focusedTextKeys.has(`field::${page.pageId}::${formKey}::${fieldName}`),
+          Boolean(this.textStates.get(`field::${page.pageId}::${formKey}::${fieldName}`)?.focused),
         getFocusHandle: (id) => this.getViewFocusHandle(id),
         pushOverlay: (el, focusId) => pageOverlays.push({ el, focusId }),
         callbacks: {
