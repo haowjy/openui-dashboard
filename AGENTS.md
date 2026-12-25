@@ -17,6 +17,7 @@ Merge your own PR with a merge commit, without asking, once:
 - `npm test` and `herdr-app check` pass on the final commit. No CI runs on PRs, so run them yourself.
 - A reviewer other than the author approved it, and its blocking findings are fixed.
 - Each behavior change was exercised in `scripts/sandbox`, and in the browser UI when that is affected.
+- Its PR body has before and after screenshots of anything that looks or behaves differently on screen.
 - The PR body was reread against the final diff.
 
 A change to contributor docs only (`AGENTS.md`, `.context/`, `README.md`, `RECIPE.md`, the template) needs no reviewer or test run: label it `release:skip` and merge it. Text under `skills/` or `mods/*/openui/` is what agents run on, so it ships like code.
