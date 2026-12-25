@@ -636,7 +636,7 @@ export function parseResumeCommands(raw) {
   const out = [];
   for (const line of String(raw ?? "").split(/\r?\n/)) {
     if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(line)) continue;
-    const m = /^\s*([^:]{1,60}):\s+(\S.*?)\s*$/.exec(line);
+    const m = /^\s*([^:\s][^:]{0,59}):\s+(\S.*?)\s*$/.exec(line);
     if (m) out.push({ label: m[1].trim(), command: m[2] });
     if (out.length === MAX_RESUME_COMMANDS) break;
   }

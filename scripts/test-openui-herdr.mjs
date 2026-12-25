@@ -169,7 +169,7 @@ assert.match(formatted, /Additional context \/ questions:\nAlso check dark mode/
 
 // 5b. Resume commands: hidden or line-breaking characters never reach the clipboard
 assert.deepEqual(
-  parseResumeCommands("Continue: meridian -C '/a b' --continue c1\r\nnot a command\nBad: ls\u001b[8m; rm x\nBidi: a\u202eb\nFork: x: y\n"),
+  parseResumeCommands("Continue: meridian -C '/a b' --continue c1\r\n   : empty label\nnot a command\nBad: ls\u001b[8m; rm x\nBidi: a\u202eb\nFork: x: y\n"),
   [
     { label: "Continue", command: "meridian -C '/a b' --continue c1" },
     { label: "Fork", command: "x: y" },

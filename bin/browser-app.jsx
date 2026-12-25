@@ -590,9 +590,9 @@ function ResumeMenu({ commands }) {
       </button>
       {open && (
         <div className="od-resume-menu">
-          {commands.map((c) => (
+          {commands.map((c, i) => (
             <button
-              key={`${c.label}:${c.command}`}
+              key={`${c.label}:${c.command}:${i}`}
               type="button"
               className="od-resume-item"
               title={c.command}
