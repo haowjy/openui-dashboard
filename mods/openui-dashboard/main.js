@@ -214,7 +214,6 @@ export default class OpenUIDashboard extends View {
     // View-owned GPUI text editors (both composer and Form inputs) so closing
     // another view never releases an entity this view still renders.
     this.textStates = new Map(); // key -> { state, focused, … }
-    this.textSelection = new TextSelection();
     this.pendingText = new Set();
     this.pendingFieldSpecs = new Map();
     this.focusHandles = new Map(); // control id -> FocusHandle
@@ -640,11 +639,7 @@ export default class OpenUIDashboard extends View {
 
   render(cx) {
     this.shownPage = null; // set by renderPageView
-    const el = this.textSelection
-      .collect(() => this.renderMode(cx))
-      .on_key_down((e, evCx) => {
-        if (e.keystroke === "ctrl-shift-c") this.copySelection(evCx);
-      });
+    const el = this.renderMode(cx);
     if (!checking()) coordinator.showPage(this, this.shownPage);
     return el;
   }
@@ -652,7 +647,9 @@ export default class OpenUIDashboard extends View {
   // The terminal's copy key, which people press here too. herdr binds it only
   // while a terminal has focus; ctrl-c (cmd-c) already works in all text.
   copySelection(cx) {
-    const field = [...this.textStates.values()].find((entry) => entry.focused);
+    const field = [...this.textStates.values()].find(
+      (entry) => entry.pageId === this.shownPage && entry.focused
+    );
     let text = this.textSelection.text();
     if (field) {
       const { start, end } = field.state.selected_range();
@@ -1698,10 +1695,24 @@ export default class OpenUIDashboard extends View {
     return box.child(menu);
   }
 
-  renderPageView(pageId, { inWindow = false, t = theme() } = {}) {
+  renderPageView(pageId, opts) {
     const page = pageId ? coordinator.pages.get(pageId) : null;
     this.shownPage = page ? page.pageId : null;
+    // A patch or page switch can drop the selection without a clear event.
+    // Keep reports from the old document out of the new one's clipboard.
+    const document = page?.parsed ?? pageId;
+    if (!this.textSelection || this.selectionDocument !== document) {
+      this.selectionDocument = document;
+      this.textSelection = new TextSelection();
+    }
+    return this.textSelection
+      .collect(() => this.renderPage(pageId, page, opts))
+      .on_key_down((e, evCx) => {
+        if (e.keystroke === "ctrl-shift-c") this.copySelection(evCx);
+      });
+  }
 
+  renderPage(pageId, page, { inWindow = false, t = theme() } = {}) {
     if (!page) {
       const promptPath = `${appHome()}/mods/openui-dashboard/openui/PROMPT.md`;
       const promptText =
