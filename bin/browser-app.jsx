@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   ACTION_STEPS,
@@ -625,6 +626,7 @@ function DashboardApp() {
   // Per-page client state (kept in Maps/state so switching pages preserves drafts)
   const [stagedByPage, setStagedByPage] = useState(() => new Map()); // pageId -> Map(ctrlKey, item)
   const [detailsByPage, setDetailsByPage] = useState(() => new Map()); // pageId -> Map(ctrlKey, text)
+  const [copiedByPage, setCopiedByPage] = useState(() => new Map()); // pageId -> Map(ctrlKey, details text last copied)
   const [noteByPage, setNoteByPage] = useState(() => new Map()); // pageId -> string
   const [composerTargetByPage, setComposerTargetByPage] = useState(() => new Map()); // pageId -> ctrlKey | null
   const [dockOpenByPage, setDockOpenByPage] = useState(() => new Map()); // pageId -> boolean
@@ -641,7 +643,7 @@ function DashboardApp() {
 
   // The latest render's drafts, for refresh() to read
   const draftsRef = useRef(null);
-  draftsRef.current = { staged: stagedByPage, details: detailsByPage };
+  draftsRef.current = { staged: stagedByPage, details: detailsByPage, copied: copiedByPage };
 
   const composerRef = useRef(null);
   const selectedRowRef = useRef(null);
@@ -659,27 +661,38 @@ function DashboardApp() {
     try {
       const res = await fetch("/api/pages");
       const next = await res.json();
+      const box = composerRef.current;
+      const { value: typed, selectionStart, selectionEnd } = box ?? {};
+      // Rendered before anything else runs, so the next refresh reads these drafts.
+      flushSync(() => applyPages(next));
+      // Changing a textarea's value moves its cursor to the end. Keep it where it was in
+      // the user's text, which is now the start of the note or was moved into it.
+      if (typed && box === document.activeElement && box.value !== typed) {
+        const at = box.value.startsWith(typed) ? 0 : box.value.lastIndexOf(typed);
+        if (at >= 0) box.setSelectionRange(at + selectionStart, at + selectionEnd);
+      }
+    } catch {}
+
+    function applyPages(next) {
       setData(next);
       setSelectedId((prev) => {
         if (prev && (next.pages || []).some((p) => p.pageId === prev)) return prev;
         return next.pages?.[0]?.pageId ?? null;
       });
       // Details typed for a control this refresh removes or changes move to the note
-      const { staged: stagedNow, details: detailsNow } = draftsRef.current;
+      const { staged, details, copied } = draftsRef.current;
       for (const p of next.pages || []) {
         const valid = new Set((p.controls || []).map((c) => c.key));
-        const pageStaged = stagedNow.get(p.pageId);
-        const pageDetails = detailsNow.get(p.pageId);
-        if (!noteWithOrphanedDetails("", pageStaged, pageDetails, valid)) continue;
+        const drafts = {
+          staged: staged.get(p.pageId),
+          details: details.get(p.pageId),
+          copied: copied.get(p.pageId),
+        };
+        if (!noteWithOrphanedDetails("", drafts, valid)) continue;
         setNoteByPage((prev) =>
-          new Map(prev).set(
-            p.pageId,
-            noteWithOrphanedDetails(prev.get(p.pageId), pageStaged, pageDetails, valid),
-          ),
+          new Map(prev).set(p.pageId, noteWithOrphanedDetails(prev.get(p.pageId), drafts, valid)),
         );
       }
-      // Moved once: a second refresh before the next render mustn't move them again.
-      draftsRef.current = { staged: new Map(), details: new Map() };
       // Prune staged/details for controls removed or changed on refresh
       setStagedByPage((prev) => {
         let changed = false;
@@ -717,7 +730,7 @@ function DashboardApp() {
         }
         return changed ? copy : prev;
       });
-    } catch {}
+    }
   }, []);
 
   useEffect(() => {
@@ -1054,6 +1067,11 @@ function DashboardApp() {
       next.delete(page.pageId);
       return next;
     });
+    setCopiedByPage((prev) => {
+      const next = new Map(prev);
+      next.delete(page.pageId);
+      return next;
+    });
     setNoteByPage((prev) => {
       const next = new Map(prev);
       next.delete(page.pageId);
@@ -1083,6 +1101,7 @@ function DashboardApp() {
     };
     setStagedByPage(pruneMap);
     setDetailsByPage(pruneMap);
+    setCopiedByPage(pruneMap);
     setNoteByPage(pruneMap);
     setComposerTargetByPage(pruneMap);
     setDockOpenByPage(pruneMap);
@@ -1165,9 +1184,11 @@ function DashboardApp() {
     }));
     const text = formatAnswers(items, noteText, pageDir);
     if (!text) return;
-    await copyText(text);
+    if (!(await copyText(text))) return;
     // The copied text has these details, so a later patch needn't save them to the note.
-    for (const [k, it] of stagedEntries) it.copiedDetails = detailsMap.get(k) || "";
+    setCopiedByPage((prev) =>
+      new Map(prev).set(page.pageId, new Map(stagedEntries.map(([k]) => [k, detailsMap.get(k) || ""]))),
+    );
     setCopiedAnswers(true);
     clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = setTimeout(() => setCopiedAnswers(false), 1800);

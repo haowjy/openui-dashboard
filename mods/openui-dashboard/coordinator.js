@@ -1706,8 +1706,7 @@ class DashboardCoordinator {
     }
     const composerNote = noteWithOrphanedDetails(
       existingState?.composerNote,
-      existingState?.staged,
-      existingState?.details,
+      existingState ?? {},
       validKeys
     );
     // Per-answer details, keyed by control. Kept through unstage/re-pick so a
@@ -1715,6 +1714,10 @@ class DashboardCoordinator {
     const details = new Map();
     for (const [k, v] of existingState?.details ?? []) {
       if (validKeys.has(k)) details.set(k, v);
+    }
+    const copied = new Map();
+    for (const [k, v] of existingState?.copied ?? []) {
+      if (validKeys.has(k)) copied.set(k, v);
     }
 
     const liveControls = analysis.controls.filter((c) => !sentMap.has(c.key));
@@ -1761,6 +1764,7 @@ class DashboardCoordinator {
       formValues,
       composerNote,
       details,
+      copied, // control key -> details text last copied out
       uiState: existingState?.uiState ?? new Map(),
       changedStatements,
       liveControls,
@@ -1771,7 +1775,10 @@ class DashboardCoordinator {
       lastReopenError: existingState?.lastReopenError ?? null,
     });
 
-    this.markSyncDirty();
+    // A changed note can't wait for the end of the sync: until the open composers show it,
+    // the next key typed in one writes its old text back over the details just moved.
+    if (existingState && existingState.composerNote !== composerNote) this.notifyAll();
+    else this.markSyncDirty();
     this.ensurePageRuntime(pageId, currentSource, parsed, isEnded);
     return { deleted: false, wroteDisk: metaDirty || appliedAny || patchRes.rejectedAny };
   }
@@ -1993,7 +2000,7 @@ class DashboardCoordinator {
   // The copied text has these details, so a later patch needn't save them to the note.
   markStagedCopied(pageId) {
     const page = this.pages.get(pageId);
-    for (const [key, item] of page?.staged ?? []) item.copiedDetails = page.details.get(key) ?? "";
+    for (const key of page?.staged.keys() ?? []) page.copied.set(key, page.details.get(key) ?? "");
   }
 
   // Staged answers in the order their questions appear on the page.
@@ -2050,6 +2057,7 @@ class DashboardCoordinator {
     }
     page.staged.clear();
     page.details.clear();
+    page.copied.clear();
     page.composerNote = "";
     page.lastSendError = null;
     this.notifyAll();
@@ -2098,6 +2106,16 @@ class DashboardCoordinator {
         return;
       }
 
+      // Clear what was delivered before the slow history write, so nothing typed, answered
+      // or moved to the note while it runs is cleared with it.
+      for (const { control } of items) {
+        cur.staged.delete(control.key);
+        cur.details.delete(control.key);
+        cur.copied.delete(control.key);
+      }
+      cur.composerNote = "";
+      this.notifyAll();
+
       const now = Date.now();
       let appendErr = null;
       if (items.length > 0) {
@@ -2117,14 +2135,11 @@ class DashboardCoordinator {
         for (const e of entries) {
           const key = `${e.statement}#${e.place}@${e.hash}`;
           latest.sentMap.set(key, e);
-          latest.staged.delete(key);
-          latest.details.delete(key);
         }
         latest.liveControls = latest.analysis.controls.filter((c) => !latest.sentMap.has(c.key));
         latest.waitingCount = latest.ended ? 0 : latest.liveControls.length;
       }
       const latest = this.pages.get(pageId) ?? cur;
-      latest.composerNote = "";
       latest.lastSendError = appendErr;
     } finally {
       const latest = this.pages.get(pageId) ?? page;

@@ -723,15 +723,16 @@ export function formatAnswers(items, note = "", pageDir = "") {
 
 // The composer note after a patch removes or changes answered questions. A staged answer
 // goes with its question, but the details typed for it move to the note, so an update
-// never deletes what the user is writing. Details already copied out (`copiedDetails`)
-// were delivered, so they don't come back.
-export function noteWithOrphanedDetails(note, staged, details, validKeys) {
+// never deletes what the user is writing. Details already copied out (`copied`, control
+// key -> text) were delivered, so they don't come back. The note's own text stays as is,
+// trailing space included: the user may be in the middle of typing it.
+export function noteWithOrphanedDetails(note, { staged, details, copied }, validKeys) {
   let out = String(note ?? "");
   for (const [key, item] of staged ?? []) {
     const text = String(details?.get(key) ?? "");
-    if (validKeys.has(key) || !text.trim() || text === item.copiedDetails) continue;
+    if (validKeys.has(key) || !text.trim() || text === copied?.get(key)) continue;
     const label = String(item.label ?? "").split("\n")[0].trim();
-    out = `${out.trim() ? `${out.trimEnd()}\n\n` : ""}${label ? `About “${label}”: ` : ""}${text}`;
+    out = `${out.trim() ? `${out}\n\n` : ""}${label ? `About “${label}”: ` : ""}${text}`;
   }
   return out;
 }

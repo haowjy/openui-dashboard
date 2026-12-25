@@ -274,7 +274,14 @@ export default class OpenUIDashboard extends View {
             // Send, Clear, a patch, or another view changed the note; mirror that.
             const want = p.composerNote ?? "";
             try {
-              if (entry.state.value() !== want) entry.state.set_value(want);
+              const had = entry.state.value();
+              if (had !== want) {
+                // set_value moves the cursor to the start. When a patch added to the end
+                // of the note, put it back, so the user can keep typing.
+                const cursor = entry.state.selected_range();
+                entry.state.set_value(want);
+                if (had && want.startsWith(had)) entry.state.set_selected_range(cursor);
+              }
             } catch {
               this.textStates.delete(key);
             }
@@ -300,15 +307,15 @@ export default class OpenUIDashboard extends View {
     }
   }
 
-  // A patch moved this details box's text to the end of the note (noteWithOrphanedDetails):
+  // A patch moved this details box's text into the note (noteWithOrphanedDetails):
   // move the keyboard there too, with the cursor at the same place in the text.
   continueInNote({ pageId, state: from }) {
     this.createComposerState(pageId);
     const note = this.textStates.get(`composer::${pageId}`)?.state;
     if (!note) return;
-    const fromEnd = from.value().length - from.selected_range().end;
-    const at = Math.max(0, note.value().length - fromEnd);
-    note.set_selected_range({ start: at, end: at });
+    const { start, end } = from.selected_range();
+    const at = note.value().lastIndexOf(from.value());
+    if (at >= 0) note.set_selected_range({ start: at + start, end: at + end });
     note.focus();
   }
 
