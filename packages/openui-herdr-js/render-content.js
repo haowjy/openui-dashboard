@@ -153,7 +153,7 @@ export function renderContentNode(node, keyId, _activeFormKey, ctx) {
       }
       try {
         const text = TextView.markdown(keyId, md);
-        return wrap.child(interactive ? selectable(keyId, text) : text);
+        return wrap.child(interactive ? selectable(keyId, text) : text.selectable(false));
       } catch {
         return wrap.child(md);
       }
