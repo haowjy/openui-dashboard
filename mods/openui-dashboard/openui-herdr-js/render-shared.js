@@ -1,6 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { TextView } from "gpui-base";
 import { exec } from "herdr";
+import { selectable } from "./text-selection.js";
 import { COMPACT_TYPE, RADIUS, TYPE } from "./ui-tokens.js";
 
 const GAP_PX = {
@@ -111,7 +112,7 @@ export function selectableText(id, text, interactive, color = null, opts = null)
   const str = String(text ?? "");
   if (!interactive || !str) return str;
   try {
-    let el = TextView.markdown(id, str).selectable(true);
+    let el = selectable(id, TextView.markdown(id, str));
     if (color) el = el.text_color(color);
     if (opts?.bold) el = el.font_semibold();
     return el;
@@ -126,7 +127,7 @@ export function selectablePlain(id, text, interactive, color = null, opts = null
   // so bold labels/values render as native GPUI text to keep their weight.
   if (!interactive || !str || opts?.bold) return str;
   try {
-    let el = TextView.html(id, `<span>${escapeHtml(str)}</span>`).selectable(true);
+    let el = selectable(id, TextView.html(id, `<span>${escapeHtml(str)}</span>`));
     if (color) el = el.text_color(color);
     // A text view sizes to its whole line; as a flex child it would never
     // shrink, so long text overran the next table column instead of wrapping.

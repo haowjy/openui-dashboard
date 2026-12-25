@@ -1,6 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { TextView } from "gpui-base";
 import { COMPACT_TYPE, RADIUS, TYPE } from "./ui-tokens.js";
+import { selectable } from "./text-selection.js";
 import {
   extractButtonAction,
   galleryModalOpener,
@@ -151,7 +152,8 @@ export function renderContentNode(node, keyId, _activeFormKey, ctx) {
         wrap = wrap.p(14).rounded(RADIUS.lg).bg(canvasBg);
       }
       try {
-        return wrap.child(TextView.markdown(keyId, md).selectable(interactive));
+        const text = TextView.markdown(keyId, md);
+        return wrap.child(interactive ? selectable(keyId, text) : text.selectable(false));
       } catch {
         return wrap.child(md);
       }
