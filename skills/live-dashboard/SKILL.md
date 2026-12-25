@@ -42,7 +42,7 @@ Most of these take a patch of one to three statements. Skip the ones the user co
 
 **Before you end a turn,** compare the page with what you now know: the header, the number cards, every open question, every "waiting on" or "yours to merge". If a line is no longer true, patch it first.
 
-**Survive compaction and restarts:** right after your first patch, record `"I keep a live dashboard at <$PAGE_DIR>; load /live-dashboard and keep it current"` wherever your state survives (your task list, work notes, or compaction summary). After compacting or resuming, check `page.oui` against real state before going on with the work.
+**Survive compaction and restarts:** right after your first patch, record `"I keep a live dashboard at <$PAGE_DIR>; load /live-dashboard and keep it current"` in your task list or work notes if you keep any, and in the summary when you compact. It is a note to yourself, so leave it out of your replies. After compacting or resuming, check `page.oui` against real state before going on with the work.
 
 ## What makes a good dashboard
 
