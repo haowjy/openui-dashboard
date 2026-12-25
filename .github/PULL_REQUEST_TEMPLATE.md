@@ -27,8 +27,11 @@
 ## Examples
 
 <!-- One ### block per behavior change: the page or `.oui` patch used, the
-     steps, and Before and After. Show anything visible in screenshots or a
-     video, uploaded with `gh pr edit --attach <file>` and never committed.
+     steps, and Before and After. A change someone can see needs screenshots,
+     or a video for motion: before and after for a fix, after only for
+     something new. Upload them with `gh pr edit --attach <file>`, never
+     commit them. When nothing looks different, replace the table with "No
+     visual change" and why.
      Take them in `scripts/sandbox` or a test browser, with made-up page
      content: this repo is public and uploads can't be deleted. -->
 
@@ -37,6 +40,10 @@
 1. Setup: ...
 2. ...
 3. Expect: main ... This branch ...
+
+| Before | After |
+|---|---|
+| ![Before: <what it shows>](before.png) | ![After: <what it shows>](after.png) |
 
 ## Design decisions
 
