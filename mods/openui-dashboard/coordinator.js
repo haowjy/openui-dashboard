@@ -32,6 +32,7 @@ import {
   isSafeName,
   parentPageId,
   parseAnswersJsonl,
+  parseResumeCommands,
   parsePageId,
 } from "./core.js";
 
@@ -49,6 +50,7 @@ const SYNC_STALE_MS = 30 * 1000;
 const POLL_MS = 2000;
 const IO_TIMEOUT_MS = 8000;
 const PANE_ADOPT_MS = 250;
+const NEW_TERMINAL_WAIT_MS = 5000;
 const IMAGE_LOAD_STALE_MS = 30 * 1000;
 const IMAGE_RETRY_BASE_MS = 2000;
 const IMAGE_RETRY_MAX_MS = 60 * 1000;
@@ -148,7 +150,7 @@ function makeIo(machine = null, getCx = null) {
         'dir="$1"; ' +
         '[ -d "$dir" ] || { printf "__MISSING__\\n"; exit 0; }; ' +
         'printf "__EXISTS__\\n"; ' +
-        'for f in meta.json page.oui error.txt answers.jsonl; do ' +
+        'for f in meta.json page.oui error.txt answers.jsonl resume.txt; do ' +
         '[ -f "$dir/$f" ] && printf "F\\t%s\\n" "$f"; ' +
         'done; ' +
         'if [ -d "$dir/patches" ]; then ' +
@@ -241,6 +243,12 @@ function cleanTitle(s) {
       ""
     )
     .trim();
+}
+
+// The agent's folder is saved while it runs: a closed terminal can't be asked
+// for it, and it may close while no view is syncing.
+function savesCwd(live, savedCwd) {
+  return Boolean(live?.cwd && live.cwd !== savedCwd && (live.isLiveAgent || savedCwd == null));
 }
 
 function resolveLiveTerminals() {
@@ -591,6 +599,7 @@ class DashboardCoordinator {
     this.pageFingerprints = new Map();
     this.pageSyncs = new Map(); // pageId -> its folder read in flight
     this.dismissing = new Set(); // pageIds whose folder is being deleted
+    this.reopening = new Set(); // main pageIds moving to a new terminal
     this.pendingSplits = new Set(); // pageIds awaiting the pane-adopt timer
     this.ageTimer = null;
     this.syncDirty = false;
@@ -1031,7 +1040,7 @@ class DashboardCoordinator {
       'printf "P\\t%s\\n" "$b"; ' +
       'done; ' +
       'fi; ' +
-      'for f in meta.json page.oui error.txt answers.jsonl; do ' +
+      'for f in meta.json page.oui error.txt answers.jsonl resume.txt; do ' +
       'if [ -f "./$d/$f" ]; then ' +
       'printf "F\\t%s\\n" "$f"; ' +
       'if [ "$found" -eq 0 ]; then set -- "./$d/$f"; found=1; else set -- "$@" "./$d/$f"; fi; ' +
@@ -1257,7 +1266,8 @@ class DashboardCoordinator {
           if (this.dismissing.has(pageId) || this.pages.get(pageId) !== existing) continue;
           reusedId = liveStarted != null && liveStarted !== existing.started;
         }
-        if (!endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
+        const cwdChanged = savesCwd(live, existing.savedCwd);
+        if (!cwdChanged && !endedChanged && !spaceChanged && !agentChanged && !needsStarted && !reusedId) {
           if (this.applyLiveFields(existing, live)) {
             this.markSyncDirty();
           }
@@ -1425,11 +1435,12 @@ class DashboardCoordinator {
 
     // Fetch existing files in parallel (single RTT for remote pages); throw on
     // read error so a transient failure never looks like an empty/missing file.
-    const [metaRaw, initialSourceRaw, initialErrorRaw, answersRaw] = await Promise.all([
+    const [metaRaw, initialSourceRaw, initialErrorRaw, answersRaw, resumeRaw] = await Promise.all([
       hasFile("meta.json") ? io.readTextStrict(`${dir}/meta.json`) : Promise.resolve(null),
       hasFile("page.oui") ? io.readTextStrict(`${dir}/page.oui`) : Promise.resolve(null),
       hasFile("error.txt") ? io.readTextStrict(`${dir}/error.txt`) : Promise.resolve(null),
       hasFile("answers.jsonl") ? io.readTextStrict(`${dir}/answers.jsonl`) : Promise.resolve(null),
+      hasFile("resume.txt") ? io.readTextStrict(`${dir}/resume.txt`) : Promise.resolve(null),
     ]);
     if (!isCurrent()) return { deleted: false, wroteDisk: false };
 
@@ -1485,6 +1496,7 @@ class DashboardCoordinator {
         ended: !live?.isLiveAgent,
         ended_at: live?.isLiveAgent ? null : Date.now(),
         updated_at: Date.now(),
+        cwd: live?.cwd ?? null,
       };
       metaDirty = true;
     } else {
@@ -1510,6 +1522,10 @@ class DashboardCoordinator {
           : null;
         if (expectedAgent && meta.agent !== expectedAgent) {
           meta.agent = expectedAgent;
+          metaDirty = true;
+        }
+        if (savesCwd(live, meta.cwd)) {
+          meta.cwd = live.cwd;
           metaDirty = true;
         }
         if (live.isLiveAgent && meta.ended) {
@@ -1693,7 +1709,8 @@ class DashboardCoordinator {
       since: live?.since ?? null,
       program: live?.program ?? existingState?.program ?? null,
       ownPane: live?.ownPane ?? null,
-      cwd: live?.cwd ?? existingState?.cwd ?? null,
+      cwd: live?.cwd ?? existingState?.cwd ?? meta.cwd ?? null,
+      savedCwd: meta.cwd ?? null,
       source: currentSource,
       parsed,
       evaluatedRoot: nextEvaluatedRoot,
@@ -1712,6 +1729,7 @@ class DashboardCoordinator {
       liveControls,
       waitingCount,
       errorText,
+      resumeCommands: parseResumeCommands(resumeRaw),
       lastSendError: existingState?.lastSendError ?? null,
     });
 
@@ -2290,6 +2308,108 @@ class DashboardCoordinator {
     const page = this.pages.get(pageId);
     if (!page || page.ended || !page.isLiveAgent) return;
     run("agent.focus", { terminal: page.terminal });
+  }
+
+  // Commands that bring an ended page's agent back. A sub-dashboard has its
+  // main page's agent, so it offers the main page's commands.
+  getResumeCommands(pageId) {
+    const main = this.pages.get(parentPageId(pageId) ?? pageId);
+    return main?.resumeCommands ?? [];
+  }
+
+  hasTerminal(pageId) {
+    const { terminalAddr } = parsePageId(pageId);
+    return (terminals() ?? []).some((x) => x.address === terminalAddr && x.state === "live");
+  }
+
+  showTerminal(pageId) {
+    const { terminalAddr } = parsePageId(pageId);
+    const pane = (panes() ?? []).find((p) => p.terminal === terminalAddr);
+    if (pane) this.focusPagePane(pane);
+    else run("terminal.keep", { terminal: terminalAddr });
+  }
+
+  // Open a shell for a page whose terminal is gone and move the page to it. An
+  // agent finds its page by its terminal's ID, so without the move a resumed
+  // agent would start an empty page. Resolves with the page's new ID.
+  async reopenTerminal(pageId, taskCx) {
+    const mainId = parentPageId(pageId) ?? pageId;
+    const main = this.pages.get(mainId);
+    if (!main?.ended || this.reopening.has(mainId) || this.hasTerminal(mainId)) return null;
+    this.reopening.add(mainId);
+    main.lastReopenError = null;
+    const moving = [mainId, ...this.getSubpageIds(mainId)];
+    try {
+      const before = new Set((panes() ?? []).map((p) => p.pane));
+      run("tab.new", {
+        ...(main.space ? { space: main.space } : {}),
+        ...(main.savedCwd ? { folder: main.savedCwd } : {}),
+      });
+      let pane = null;
+      const deadline = Date.now() + NEW_TERMINAL_WAIT_MS;
+      while (!pane && Date.now() < deadline) {
+        await taskCx.sleep(50);
+        const tab = focused()?.tab;
+        pane = (panes() ?? []).find((p) => p.terminal && p.tab === tab && !before.has(p.pane)) ?? null;
+      }
+      if (!pane) throw new Error("the new terminal did not open");
+
+      const { machine, baseTerminal: oldTid } = parsePageId(mainId);
+      const { machine: newMachine, baseTerminal: newTid } = parsePageId(pane.terminal);
+      if (newMachine !== machine) throw new Error("the new terminal opened on another machine");
+      const io = this.makeIo(machine);
+      const started = await this.getCreatedMs(pane.terminal, taskCx);
+
+      // As in dismissPage: no sync may write these folders while they move.
+      for (const id of moving) this.dismissing.add(id);
+      const oldPanes = [...this.pagePanes].filter(([, id]) => moving.includes(id)).map(([p]) => p);
+      const renamed = (id) => pane.terminal + id.slice(mainId.length);
+      for (const id of moving) {
+        await this.pageSyncs.get(id)?.catch(() => {});
+        const page = this.pages.get(id);
+        if (!page) continue;
+        const dir = page.pageDir;
+        const newDir = `${dir.slice(0, dir.lastIndexOf("/"))}/${parsePageId(renamed(id)).dirName}`;
+        const meta = JSON.parse(await io.readTextStrict(`${dir}/meta.json`));
+        await io.rename(dir, newDir);
+        await io.writeText(
+          `${newDir}/meta.json`,
+          JSON.stringify({ ...meta, terminal: newTid, started }, null, 2)
+        );
+        const source = page.source?.replaceAll(
+          new RegExp(`dashboard://${oldTid}(?=--|["/])`, "g"),
+          `dashboard://${newTid}`
+        );
+        if (source && source !== page.source) await io.writeText(`${newDir}/page.oui`, source);
+        // Carries over unsent answers; the next sync reads the rest from disk.
+        this.pages.set(renamed(id), { ...page, pageId: renamed(id), pageDir: newDir, terminal: pane.terminal });
+        this.removePage(id);
+      }
+
+      if (oldPanes.length > 0) {
+        run("pane.split", {
+          pane: pane.pane,
+          direction: "right",
+          mod: "openui-dashboard",
+          props: { mode: "page", page: parsePageId(renamed(pageId)).dirName },
+        });
+      }
+      for (const p of oldPanes) this.pagePanes.delete(p);
+      this.persistPagePanes();
+      run("pane.focus", { pane: pane.pane });
+      // Close last: the view that started this may be in one of these panes.
+      for (const p of oldPanes) run("pane.close", { pane: p });
+      return renamed(pageId);
+    } catch (e) {
+      const page = this.pages.get(pageId);
+      if (page) page.lastReopenError = String(e?.message ?? e);
+      return null;
+    } finally {
+      for (const id of moving) this.dismissing.delete(id);
+      this.reopening.delete(mainId);
+      this.notifyAll();
+      this.requestSync();
+    }
   }
 
   // Split this page beside its agent's terminal pane and focus it (or focus existing split).

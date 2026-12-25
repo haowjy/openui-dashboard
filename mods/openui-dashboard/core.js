@@ -627,6 +627,22 @@ export function tryMergeAndParse(ui, parser, currentSource, patchText) {
   }
 }
 
+const MAX_RESUME_COMMANDS = 6;
+
+// `resume.txt`: one `Label: command` per line, written by the agent. The page
+// only offers these to copy, never runs them. A control character could hide
+// part of a command or submit it when pasted, so such a line is dropped.
+export function parseResumeCommands(raw) {
+  const out = [];
+  for (const line of String(raw ?? "").split(/\r?\n/)) {
+    if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(line)) continue;
+    const m = /^\s*([^:]{1,60}):\s+(\S.*?)\s*$/.exec(line);
+    if (m) out.push({ label: m[1].trim(), command: m[2] });
+    if (out.length === MAX_RESUME_COMMANDS) break;
+  }
+  return out;
+}
+
 export function parseAnswersJsonl(raw) {
   const map = new Map();
   if (!raw) return map;

@@ -24,6 +24,7 @@ import {
   isSafeName,
   parentPageId,
   parseAnswersJsonl,
+  parseResumeCommands,
 } from "../mods/openui-dashboard/core.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -460,6 +461,7 @@ class StandaloneStore {
     }
 
     const answersRaw = (await readTextSafe(path.join(dir, "answers.jsonl"))) ?? "";
+    const resumeRaw = (await readTextSafe(path.join(dir, "resume.txt"))) ?? "";
     const metaOut = metaDirty ? JSON.stringify(meta, null, 2) : (metaRaw ?? "");
     const prev = this.pages.get(pageId);
     if (
@@ -468,6 +470,7 @@ class StandaloneStore {
       prev.source === currentSource &&
       prev.errorText === errorText &&
       prev.answersRaw === answersRaw &&
+      prev.resumeRaw === resumeRaw &&
       prev.metaRaw === metaOut
     ) {
       return false;
@@ -501,6 +504,8 @@ class StandaloneStore {
       waitingCount,
       errorText,
       answersRaw,
+      resumeRaw,
+      resumeCommands: parseResumeCommands(resumeRaw),
       metaRaw: metaOut,
     });
     return true;
@@ -527,7 +532,7 @@ class StandaloneStore {
         }
         return (b.updated_at || 0) - (a.updated_at || 0);
       })
-      .map(({ hasRoot, answersRaw, metaRaw, ...rest }) => rest);
+      .map(({ hasRoot, answersRaw, metaRaw, resumeRaw, ...rest }) => rest);
 
     return {
       version: this.version,
@@ -955,6 +960,45 @@ const INDEX_HTML = `<!doctype html>
   }
   .od-btn-danger:hover:not(:disabled) {
     opacity: 0.9;
+  }
+  .od-resume {
+    position: relative;
+  }
+  .od-resume-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 20;
+    width: min(420px, 80vw);
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--openui-border-default, #e3e5e9);
+    background: var(--openui-foreground, #ffffff);
+    box-shadow: var(--openui-shadow-s, 0 2px 8px rgba(0, 0, 0, 0.06));
+  }
+  .od-resume-item {
+    display: block;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--openui-text-neutral-primary, #18181b);
+    font: 500 12px/1.4 var(--openui-font-body, ui-sans-serif, system-ui, sans-serif);
+    text-align: left;
+    cursor: pointer;
+  }
+  .od-resume-item:hover,
+  .od-resume-item:focus-visible {
+    background: var(--openui-elevated-hover, rgba(128, 128, 128, 0.12));
+  }
+  .od-resume-item code {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font: 11px/1.4 var(--openui-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    color: var(--openui-text-neutral-secondary, #646974);
   }
   .od-back-btn {
     height: 24px;

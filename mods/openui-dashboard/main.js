@@ -177,6 +177,9 @@ export default class OpenUIDashboard extends View {
     this.copiedSeq = 0;
     this.copiedAnswers = false;
     this.copiedAnswersSeq = 0;
+    this.resumeOpen = false;
+    this.copiedResume = null; // label of the resume command just copied
+    this.copiedResumeSeq = 0;
     this.selectedPageId = null;
     this.scope = "this"; // "this" | "all" in floating window
     this.expandedEarlier = new Set();
@@ -1521,6 +1524,127 @@ export default class OpenUIDashboard extends View {
     return card;
   }
 
+  copyResume({ label, command }, cx) {
+    cx.write_to_clipboard(command);
+    this.copiedResume = label;
+    this.resumeOpen = false;
+    const seq = ++this.copiedResumeSeq;
+    cx.notify();
+    cx.timer.after(1800, () => {
+      if (this.alive && this.copiedResumeSeq === seq) {
+        this.copiedResume = null;
+        this.cx?.notify();
+      }
+    });
+  }
+
+  // One Resume button on an ended page. Its rows copy a command or show a
+  // terminal; none of them runs the command.
+  renderEndedNotice(page, t, inWindow) {
+    const pageId = page.pageId;
+    const commands = coordinator.getResumeCommands(pageId);
+    const hasTerminal = coordinator.hasTerminal(pageId);
+    const row = (id, label, detail, onRun) =>
+      div()
+        .id(id)
+        .px(8)
+        .py(5)
+        .gap(8)
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w(0)
+        .rounded(RADIUS.sm)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => onRun(cx))
+        .child(div().flex_none().text_size(TYPE.sm).text_color(t.foreground).child(label))
+        .child(div().flex_1().min_w(0).truncate().text_size(TYPE.xs).text_color(t.dim).child(detail));
+
+    const box = div()
+      .flex()
+      .flex_col()
+      .gap(6)
+      .px(10)
+      .py(6)
+      .rounded(RADIUS.md)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        div()
+          .flex()
+          .flex_row()
+          .items_center()
+          .gap(10)
+          .min_w(0)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(TYPE.xs)
+              .text_color(t.muted)
+              .child("This agent has ended. Send is off — you can still pick answers and copy them.")
+          )
+          .child(
+            div()
+              .id(`resume-${pageId}`)
+              .h(24)
+              .px(10)
+              .flex_none()
+              .flex()
+              .items_center()
+              .gap(4)
+              .rounded(RADIUS.md)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .text_size(TYPE.sm)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                this.resumeOpen = !this.resumeOpen;
+                cx.notify();
+              })
+              .child(this.copiedResume ? `Copied: ${this.copiedResume}` : "Resume")
+              .child(modIcon(this.resumeOpen ? "chevron-down" : "chevron-right", 12, t.muted))
+          )
+      );
+    if (!this.resumeOpen) return box;
+
+    const menu = div().flex().flex_col().min_w(0).pt(4).border_t_1().border_color(t.border);
+    commands.forEach((c, i) => {
+      menu.child(row(`resume-copy-${i}`, `Copy: ${c.label}`, c.command, (cx) => this.copyResume(c, cx)));
+    });
+    menu.child(
+      hasTerminal
+        ? row("resume-terminal", "Go to its terminal", page.terminal, () => {
+            this.resumeOpen = false;
+            coordinator.showTerminal(pageId);
+          })
+        : row(
+            "resume-terminal",
+            "Open a new terminal",
+            commands[0] ? `Also copies "${commands[0].label}" for you to paste` : (page.savedCwd ?? ""),
+            (cx) => {
+              if (commands[0]) this.copyResume(commands[0], cx);
+              this.resumeOpen = false;
+              cx.spawn(
+                async (taskCx) => {
+                  const next = await coordinator.reopenTerminal(pageId, taskCx);
+                  if (next && this.alive && inWindow) this.selectInWindow(next);
+                },
+                { owner: null }
+              );
+            }
+          )
+    );
+    return box.child(menu);
+  }
+
   renderPageView(pageId, { inWindow = false, t = theme() } = {}) {
     const page = pageId ? coordinator.pages.get(pageId) : null;
     this.shownPage = page ? page.pageId : null;
@@ -1835,10 +1959,7 @@ export default class OpenUIDashboard extends View {
     // Status notices
     if (page.ended) {
       content.child(
-        noticeBanner(
-          "This agent has ended. Send is off — you can still pick answers and copy them.",
-          { bg: t.raised, border: t.border, color: t.muted }
-        )
+        this.renderEndedNotice(page, t, inWindow)
       );
     } else if (page.status === "blocked") {
       content.child(
@@ -1846,6 +1967,16 @@ export default class OpenUIDashboard extends View {
           "The agent is on a dialog. Send is paused — you can stage or copy answers.",
           { bg: t.raised, border: t.blocked, color: t.blocked }
         )
+      );
+    }
+
+    if (page.lastReopenError) {
+      content.child(
+        noticeBanner(`Couldn't open a new terminal: ${page.lastReopenError}`, {
+          bg: t.raised,
+          border: t.blocked,
+          color: t.blocked,
+        })
       );
     }
 
