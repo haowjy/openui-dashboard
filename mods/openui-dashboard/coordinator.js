@@ -2535,8 +2535,9 @@ class DashboardCoordinator {
     } finally {
       for (const id of locked) this.dismissing.delete(id);
       this.reopening.delete(mainId);
+      // Leave the next sync to the owner's poll: one started here belongs to the
+      // view just closed, never finishes, and blocks syncing until it goes stale.
       this.notifyAll();
-      this.requestSync();
     }
   }
 
