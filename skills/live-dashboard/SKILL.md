@@ -2,7 +2,7 @@
 name: live-dashboard
 description: Keep a live OpenUI dashboard of current state, pending decisions, and recommendations for the rest of the session, instead of dumping walls of text in the terminal. Load it once; from then on, update the page whenever what it says changes, without being asked.
 metadata:
-  version: "0.1.26"
+  version: "0.1.27"
 ---
 
 # live-dashboard
