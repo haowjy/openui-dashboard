@@ -19,6 +19,8 @@ Merge your own PR with a merge commit, without asking, once:
 - Each behavior change was exercised in `scripts/sandbox`, and in the browser UI when that is affected.
 - The PR body was reread against the final diff.
 
+A change to contributor docs only (`AGENTS.md`, `.context/`, `README.md`, `RECIPE.md`, the template) needs no reviewer or test run: label it `release:skip` and merge it. Text under `skills/` or `mods/*/openui/` is what agents run on, so it ships like code.
+
 Leave the merge to Jimmy when the PR is labeled `release:minor` or `release:major`, or when it breaks what existing pages and agents rely on: page folder files, component names and props, `config.json` keys, or the answer text agents receive. Adding to these is fine.
 
 After merging, check that the release workflow passed, then remove the worktree and branch.
