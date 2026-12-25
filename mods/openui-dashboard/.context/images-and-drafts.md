@@ -19,6 +19,8 @@ When the agent patches a page, what the user typed into a text field survives if
 
 A staged form answer survives only an unchanged form. Answers (`page.staged`, `page.details`, `page.sentMap`) are keyed by the full control key `stmt#place@hash`, and the hash covers the whole form. Any change to the form therefore unstages it, so an answer staged against an older form is never sent for a different one.
 
+The details typed for a staged answer outlive it: when a patch removes or changes the question, they move to the end of the composer note, labeled with the question (`noteWithOrphanedDetails` in `core.js`, used by both front ends). They used to be deleted with the answer, which lost what the user was typing. Details already copied out don't move, or delivered text would pile up in the note. In herdr the keyboard and cursor follow the text into the note (`continueInNote` in `main.js`).
+
 - **Standalone keys:** standalone fields are keyed `stmt:<statementId>` (`renderer.js` `getActiveStmtId`), not by their position.
 - **Text only:** only string values carry over. Select, CheckBoxGroup and other values reset when their form changes, because carrying them over could submit an option the agent removed.
 - **Forms match by name:** position in the statement can't identify a form. Removing an earlier inline form shifts `root#1` to `root#0`, which would move one form's text into another.

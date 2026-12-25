@@ -18,6 +18,15 @@ export function windowSize(key, fallback, min) {
 }
 
 /**
+ * Keeps presses on `el` from dragging the window; put it on everything below the title
+ * bar. Dragging still can't select text there (herdr-app #1838, see RECIPE.md), but
+ * double and triple click can.
+ */
+export function keepPress(el) {
+  return el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+}
+
+/**
  * Wraps `content` in a frame of `host.frame` ({ w, h }) with a resize grip. `host` holds
  * `frame`, `resize` (drag state) and `key`; `min` bounds the size.
  */

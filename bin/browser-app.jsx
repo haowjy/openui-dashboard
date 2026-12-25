@@ -36,6 +36,7 @@ import {
   extractButtonAction,
   formatAnswers,
   formatDuration,
+  noteWithOrphanedDetails,
   parentPageId,
   parseDashboardLink,
 } from "../mods/openui-dashboard/core.js";
@@ -638,6 +639,10 @@ function DashboardApp() {
   const prevFormSnapshotsRef = useRef(new Map()); // pageId -> Map(formName, json)
   const snapshotsRef = useRef(new Map()); // pageId -> last OpenUI state
 
+  // The latest render's drafts, for refresh() to read
+  const draftsRef = useRef(null);
+  draftsRef.current = { staged: stagedByPage, details: detailsByPage };
+
   const composerRef = useRef(null);
   const selectedRowRef = useRef(null);
   const copiedTimerRef = useRef(null);
@@ -659,6 +664,22 @@ function DashboardApp() {
         if (prev && (next.pages || []).some((p) => p.pageId === prev)) return prev;
         return next.pages?.[0]?.pageId ?? null;
       });
+      // Details typed for a control this refresh removes or changes move to the note
+      const { staged: stagedNow, details: detailsNow } = draftsRef.current;
+      for (const p of next.pages || []) {
+        const valid = new Set((p.controls || []).map((c) => c.key));
+        const pageStaged = stagedNow.get(p.pageId);
+        const pageDetails = detailsNow.get(p.pageId);
+        if (!noteWithOrphanedDetails("", pageStaged, pageDetails, valid)) continue;
+        setNoteByPage((prev) =>
+          new Map(prev).set(
+            p.pageId,
+            noteWithOrphanedDetails(prev.get(p.pageId), pageStaged, pageDetails, valid),
+          ),
+        );
+      }
+      // Moved once: a second refresh before the next render mustn't move them again.
+      draftsRef.current = { staged: new Map(), details: new Map() };
       // Prune staged/details for controls removed or changed on refresh
       setStagedByPage((prev) => {
         let changed = false;
@@ -1145,6 +1166,8 @@ function DashboardApp() {
     const text = formatAnswers(items, noteText, pageDir);
     if (!text) return;
     await copyText(text);
+    // The copied text has these details, so a later patch needn't save them to the note.
+    for (const [k, it] of stagedEntries) it.copiedDetails = detailsMap.get(k) || "";
     setCopiedAnswers(true);
     clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = setTimeout(() => setCopiedAnswers(false), 1800);

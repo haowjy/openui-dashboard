@@ -721,6 +721,21 @@ export function formatAnswers(items, note = "", pageDir = "") {
   return parts.join("\n");
 }
 
+// The composer note after a patch removes or changes answered questions. A staged answer
+// goes with its question, but the details typed for it move to the note, so an update
+// never deletes what the user is writing. Details already copied out (`copiedDetails`)
+// were delivered, so they don't come back.
+export function noteWithOrphanedDetails(note, staged, details, validKeys) {
+  let out = String(note ?? "");
+  for (const [key, item] of staged ?? []) {
+    const text = String(details?.get(key) ?? "");
+    if (validKeys.has(key) || !text.trim() || text === item.copiedDetails) continue;
+    const label = String(item.label ?? "").split("\n")[0].trim();
+    out = `${out.trim() ? `${out.trimEnd()}\n\n` : ""}${label ? `About “${label}”: ` : ""}${text}`;
+  }
+  return out;
+}
+
 // Shared patch-application loop with injected file I/O. `alive`, when given,
 // is asked before each patch's writes: once it says no, a newer run owns the
 // folder and this one stops rather than overwrite page.oui with an older merge.

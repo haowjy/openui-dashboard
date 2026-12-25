@@ -3,7 +3,7 @@ import { InputState, ScrollHandle, TextView, Textarea, TextareaState } from "gpu
 import { appHome, checking, closeOverlay, focused, layout, openOverlay, props, run, spaces, theme } from "herdr";
 import { coordinator } from "./coordinator.js";
 import { formatDuration, parentPageId, parseDashboardLink, parsePageId } from "./core.js";
-import { windowFrame, windowSize } from "./window-frame.js";
+import { keepPress, windowFrame, windowSize } from "./window-frame.js";
 import { RADIUS, TYPE, renderOpenUI } from "./openui-herdr-js/index.js";
 
 function appIcon(program, size, t) {
@@ -245,6 +245,7 @@ export default class OpenUIDashboard extends View {
         while (this.alive) {
           ver = await coordinator.waitForChange(ver);
           if (!this.alive) break;
+          let typingIn = null; // the details box a patch took away while the user was typing in it
           for (const [key, entry] of [...this.textStates.entries()]) {
             const p = coordinator.pages.get(entry.pageId);
             if (!p) {
@@ -254,6 +255,9 @@ export default class OpenUIDashboard extends View {
             if (entry.isDetails) {
               // Evict once unstaged and cleared (e.g. after Send, Clear, or control removal).
               if (!p.staged.has(entry.ctrlKey) && !p.details.has(entry.ctrlKey)) {
+                if (entry.focused && !p.analysis.controls.some((c) => c.key === entry.ctrlKey)) {
+                  typingIn = entry;
+                }
                 this.textStates.delete(key);
                 continue;
               }
@@ -267,15 +271,15 @@ export default class OpenUIDashboard extends View {
               continue;
             }
             if (!entry.isComposer) continue;
-            if ((p.composerResetSeq ?? 0) !== entry.resetSeq) {
-              entry.resetSeq = p.composerResetSeq ?? 0;
-              try {
-                entry.state.set_value(p.composerNote ?? "");
-              } catch {
-                this.textStates.delete(key);
-              }
+            // Send, Clear, a patch, or another view changed the note; mirror that.
+            const want = p.composerNote ?? "";
+            try {
+              if (entry.state.value() !== want) entry.state.set_value(want);
+            } catch {
+              this.textStates.delete(key);
             }
           }
+          if (typingIn) this.continueInNote(typingIn);
           taskCx.notify();
         }
       });
@@ -296,6 +300,18 @@ export default class OpenUIDashboard extends View {
     }
   }
 
+  // A patch moved this details box's text to the end of the note (noteWithOrphanedDetails):
+  // move the keyboard there too, with the cursor at the same place in the text.
+  continueInNote({ pageId, state: from }) {
+    this.createComposerState(pageId);
+    const note = this.textStates.get(`composer::${pageId}`)?.state;
+    if (!note) return;
+    const fromEnd = from.value().length - from.selected_range().end;
+    const at = Math.max(0, note.value().length - fromEnd);
+    note.set_selected_range({ start: at, end: at });
+    note.focus();
+  }
+
   createComposerState(pageId) {
     const key = `composer::${pageId}`;
     if (!pageId || this.textStates.has(key)) return;
@@ -314,7 +330,6 @@ export default class OpenUIDashboard extends View {
       state,
       isComposer: true,
       pageId,
-      resetSeq: page?.composerResetSeq ?? 0,
     });
   }
 
@@ -584,8 +599,11 @@ export default class OpenUIDashboard extends View {
       });
       state.set_auto_grow(COMPOSER_ROWS.min, COMPOSER_ROWS.max);
       state.set_soft_wrap(true);
+      const entry = { state, isDetails: true, pageId, ctrlKey, label: curLabel, focused: false };
       state.on("change", () => coordinator.setAnswerDetails(pageId, ctrlKey, state.value()));
-      this.textStates.set(key, { state, isDetails: true, pageId, ctrlKey, label: curLabel });
+      state.on("focus", () => { entry.focused = true; });
+      state.on("blur", () => { entry.focused = false; });
+      this.textStates.set(key, entry);
     };
     if (createNow) {
       create();
@@ -741,8 +759,7 @@ export default class OpenUIDashboard extends View {
       .flex()
       .flex_col()
       .child(
-        // The title bar is where the window drags from: nothing on it but its
-        // buttons stops the press.
+        // The title bar is the only place the window drags from (see keepPress).
         div()
           .h(38)
           .px(12)
@@ -812,8 +829,8 @@ export default class OpenUIDashboard extends View {
             cx.notify();
           })
           .on_mouse_down("left", (e, cx) => {
-            if (!dims) return;
             cx.stop_propagation();
+            if (!dims) return;
             this.lbDrag = { x: e.position.x - (this.lbX ?? 0), y: e.position.y - (this.lbY ?? 0) };
             cx.notify();
           })
@@ -860,7 +877,7 @@ export default class OpenUIDashboard extends View {
       )
       .when(isGallery, (el) =>
         el.child(
-          div()
+          keepPress(div())
             .h(96)
             .flex_none()
             .px(12)
@@ -2315,6 +2332,7 @@ export default class OpenUIDashboard extends View {
                         const txt = coordinator.formatStagedAnswers(page.pageId);
                         if (txt) {
                           cx.write_to_clipboard(txt);
+                          coordinator.markStagedCopied(page.pageId);
                           this.copiedAnswers = true;
                           const seq = ++this.copiedAnswersSeq;
                           cx.notify();
@@ -2442,7 +2460,7 @@ export default class OpenUIDashboard extends View {
       .bg(t.background)
       .text_color(t.foreground)
       .child(
-        // Draggable window titlebar
+        // The title bar is the only place the window drags from (see keepPress).
         div()
           .flex()
           .flex_row()
@@ -2515,7 +2533,7 @@ export default class OpenUIDashboard extends View {
           )
       )
       .child(
-        div()
+        keepPress(div())
           .flex()
           .flex_row()
           .flex_1()

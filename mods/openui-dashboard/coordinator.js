@@ -30,6 +30,7 @@ import {
   formatAnswers,
   formatDuration,
   isSafeName,
+  noteWithOrphanedDetails,
   parentPageId,
   parseAnswersJsonl,
   parseResumeCommands,
@@ -1703,14 +1704,18 @@ class DashboardCoordinator {
         }
       }
     }
-    const composerNote = existingState?.composerNote ?? "";
+    const composerNote = noteWithOrphanedDetails(
+      existingState?.composerNote,
+      existingState?.staged,
+      existingState?.details,
+      validKeys
+    );
     // Per-answer details, keyed by control. Kept through unstage/re-pick so a
     // slip doesn't lose typing; cleared on Send (for sent answers) and Clear.
     const details = new Map();
     for (const [k, v] of existingState?.details ?? []) {
       if (validKeys.has(k)) details.set(k, v);
     }
-    const composerResetSeq = existingState?.composerResetSeq ?? 0;
 
     const liveControls = analysis.controls.filter((c) => !sentMap.has(c.key));
     const isEnded = Boolean(meta.ended);
@@ -1755,7 +1760,6 @@ class DashboardCoordinator {
       staged,
       formValues,
       composerNote,
-      composerResetSeq,
       details,
       uiState: existingState?.uiState ?? new Map(),
       changedStatements,
@@ -1986,6 +1990,12 @@ class DashboardCoordinator {
     return formatAnswers(this.stagedWithDetails(page), page.composerNote, page.pageDir);
   }
 
+  // The copied text has these details, so a later patch needn't save them to the note.
+  markStagedCopied(pageId) {
+    const page = this.pages.get(pageId);
+    for (const [key, item] of page?.staged ?? []) item.copiedDetails = page.details.get(key) ?? "";
+  }
+
   // Staged answers in the order their questions appear on the page.
   stagedInPageOrder(page) {
     const order = new Map(page.analysis.controls.map((c, i) => [c.key, i]));
@@ -2015,7 +2025,9 @@ class DashboardCoordinator {
   setComposerNote(pageId, text) {
     const page = this.pages.get(pageId);
     if (!page) return;
-    page.composerNote = String(text ?? "");
+    const next = String(text ?? "");
+    if (next === (page.composerNote ?? "")) return;
+    page.composerNote = next;
     this.notifyAll();
   }
 
@@ -2039,7 +2051,6 @@ class DashboardCoordinator {
     page.staged.clear();
     page.details.clear();
     page.composerNote = "";
-    page.composerResetSeq = (page.composerResetSeq ?? 0) + 1;
     page.lastSendError = null;
     this.notifyAll();
   }
@@ -2114,7 +2125,6 @@ class DashboardCoordinator {
       }
       const latest = this.pages.get(pageId) ?? cur;
       latest.composerNote = "";
-      latest.composerResetSeq = (latest.composerResetSeq ?? 0) + 1;
       latest.lastSendError = appendErr;
     } finally {
       const latest = this.pages.get(pageId) ?? page;
