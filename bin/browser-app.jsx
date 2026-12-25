@@ -552,6 +552,68 @@ function stableJson(val) {
   }
 }
 
+// One Resume button whose rows copy a command. The server can't tell when an
+// agent has ended, so it shows whenever the agent left commands.
+function ResumeMenu({ commands }) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const boxRef = useRef(null);
+  const timerRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (!boxRef.current?.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className="od-resume" ref={boxRef}>
+      <button
+        type="button"
+        className="od-btn od-btn-ghost od-hdr-clear-btn"
+        title="Copy a command that brings this agent back"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {copied ? "Copied!" : "Resume ▾"}
+      </button>
+      {open && (
+        <div className="od-resume-menu">
+          {commands.map((c, i) => (
+            <button
+              key={`${c.label}:${c.command}:${i}`}
+              type="button"
+              className="od-resume-item"
+              title={c.command}
+              onClick={async () => {
+                setOpen(false);
+                if (!(await copyText(c.command))) return;
+                setCopied(true);
+                clearTimeout(timerRef.current);
+                timerRef.current = setTimeout(() => setCopied(false), 1800);
+              }}
+            >
+              Copy: {c.label}
+              <code>{c.command}</code>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Main App ──
 
 function DashboardApp() {
@@ -1044,6 +1106,11 @@ function DashboardApp() {
     [clearingPageId, deletePageState, refresh],
   );
 
+  // A sub-dashboard has its main page's agent, so it offers the same commands.
+  const mainPageId = page && parentPageId(page.pageId);
+  const resumeCommands =
+    (mainPageId ? data.pages.find((p) => p.pageId === mainPageId) : page)?.resumeCommands ?? [];
+
   const handleClearPageClick = () => {
     if (!page || clearingPageId) return;
     setClearError(null);
@@ -1197,6 +1264,9 @@ function DashboardApp() {
                 </div>
                 <div className="od-page-hdr-right">
                   <span>updated {ageStr(page.updated_at)}</span>
+                  {resumeCommands.length > 0 && (
+                    <ResumeMenu key={page.pageId} commands={resumeCommands} />
+                  )}
                   <button
                     type="button"
                     className="od-btn od-btn-ghost od-hdr-clear-btn"

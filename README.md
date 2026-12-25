@@ -84,7 +84,8 @@ Under `${HERDR_APP_HOME:-~/.config/herdr-app}/data/pages/<HC_TERMINAL_ID>/` (or 
 | `error.txt` | Mod | Written when a patch is rejected (parser errors, unresolved refs, component signatures); removed on success |
 | `rejected/` | Mod | Rejected patch files moved here; previous good page stays intact |
 | `answers.jsonl` | Mod | Append-only log of sent answers (`{statement, place, hash, message, at}`) |
-| `meta.json` | Mod | Page metadata (`terminal`, `space`, `space_name`, `agent`, `started`, `ended`) |
+| `meta.json` | Mod | Page metadata (`terminal`, `space`, `space_name`, `agent`, `started`, `ended`, `cwd`) |
+| `resume.txt` | Agent | Optional commands that bring the agent back, one `Label: command` per line. The page's **Resume** button copies them and never runs them |
 
 ## Illustrative 2-turn comparison
 

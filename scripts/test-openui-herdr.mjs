@@ -12,6 +12,7 @@ import {
   buildFormPayload,
   extractButtonAction,
   formatAnswers,
+  parseResumeCommands,
   tryMergeAndParse,
 } from "../mods/openui-dashboard/core.js";
 
@@ -165,6 +166,15 @@ assert.ok(badRes.parsed.meta.unresolved.includes("nonexistent_card"));
 const formatted = formatAnswers([defaultPayload], "Also check dark mode");
 assert.ok(formatted.startsWith("[openui-dashboard]\n"));
 assert.match(formatted, /Additional context \/ questions:\nAlso check dark mode/);
+
+// 5b. Resume commands: hidden or line-breaking characters never reach the clipboard
+assert.deepEqual(
+  parseResumeCommands("Continue: meridian -C '/a b' --continue c1\r\n   : empty label\nnot a command\nBad: ls\u001b[8m; rm x\nBidi: a\u202eb\nFork: x: y\n"),
+  [
+    { label: "Continue", command: "meridian -C '/a b' --continue c1" },
+    { label: "Fork", command: "x: y" },
+  ]
+);
 
 // 6. Config filtering omits components removed from config.groups
 const { library: noPieLib } = createOpenUIHerdrLibrary(ui, {
