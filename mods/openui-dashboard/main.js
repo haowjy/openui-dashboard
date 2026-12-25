@@ -173,6 +173,9 @@ export default class OpenUIDashboard extends View {
   init(_props, cx) {
     this.cx = cx;
     this.alive = true;
+    this.closed = new Promise((resolve) => {
+      this.resolveClosed = resolve;
+    });
     this.copied = false;
     this.copiedSeq = 0;
     this.copiedAnswers = false;
@@ -283,6 +286,9 @@ export default class OpenUIDashboard extends View {
     this.selectedPageId = pageId;
     this.copiedAnswers = false;
     this.copiedAnswersSeq += 1;
+    this.resumeOpen = false;
+    this.copiedResume = null;
+    this.copiedResumeSeq += 1;
     const target = coordinator.pages.get(pageId);
     const activeSpace = focused()?.space ?? (spaces() ?? []).find((s) => s.active)?.id ?? null;
     if (target && activeSpace && target.space !== activeSpace) {
@@ -599,6 +605,7 @@ export default class OpenUIDashboard extends View {
 
   async close() {
     this.alive = false;
+    this.resolveClosed?.();
     this.textStates.clear();
     this.focusHandles.clear();
     this.pendingFocus.clear();
@@ -1628,14 +1635,20 @@ export default class OpenUIDashboard extends View {
         : row(
             "resume-terminal",
             "Open a new terminal",
-            commands[0] ? `Also copies "${commands[0].label}" for you to paste` : (page.savedCwd ?? ""),
+            commands[0] ? `Also copies "${commands[0].label}" for you to paste` : (page.savedCwd || page.cwd || ""),
             (cx) => {
               if (commands[0]) this.copyResume(commands[0], cx);
               this.resumeOpen = false;
               cx.spawn(
                 async (taskCx) => {
-                  const next = await coordinator.reopenTerminal(pageId, taskCx);
-                  if (next && this.alive && inWindow) this.selectInWindow(next);
+                  const next = await coordinator.reopenTerminal(pageId, taskCx, {
+                    isAlive: () => this.alive,
+                    closed: this.closed,
+                  });
+                  if (next && this.alive && inWindow) {
+                    this.selectInWindow(next);
+                    this.cx?.notify();
+                  }
                 },
                 { owner: null }
               );

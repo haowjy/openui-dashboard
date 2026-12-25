@@ -216,10 +216,43 @@ function makeIo(machine = null, getCx = null) {
         await exec("rm", ["-f", "--", filePath], opts);
       } catch {}
     },
+    async dirExists(dirPath) {
+      try {
+        const res = await exec("test", ["-d", dirPath], opts);
+        return res.code === 0;
+      } catch {
+        return false;
+      }
+    },
+    async pathExists(targetPath) {
+      try {
+        const res = await exec("test", ["-e", targetPath], opts);
+        return res.code === 0;
+      } catch {
+        return false;
+      }
+    },
     async rename(fromPath, toPath) {
       const res = await exec(
         "sh",
         ["-c", 'mkdir -p -- "$(dirname -- "$2")" && mv -- "$1" "$2"', "sh", fromPath, toPath],
+        opts
+      );
+      if (res.code !== 0) {
+        throw new Error(res.stderr?.trim() || `rename failed (${label})`);
+      }
+    },
+    async renameExclusive(fromPath, toPath) {
+      const res = await exec(
+        "sh",
+        [
+          "-c",
+          'if [ -e "$2" ]; then echo "destination already exists: $2" >&2; exit 2; fi; ' +
+            'mkdir -p -- "$(dirname -- "$2")" && mv -- "$1" "$2"',
+          "sh",
+          fromPath,
+          toPath,
+        ],
         opts
       );
       if (res.code !== 0) {
@@ -1309,7 +1342,7 @@ class DashboardCoordinator {
     for (const [id, page] of [...this.pages.entries()]) {
       if (!isCurrent()) return false;
       const m = page.machine ?? parsePageId(id).machine;
-      if (m !== (machine ?? null) || present.has(id)) continue;
+      if (m !== (machine ?? null) || present.has(id) || this.dismissing.has(id)) continue;
       try {
         const dirInfo = await io.inspectPageDir(page.pageDir);
         if (!isCurrent()) return false;
@@ -1731,6 +1764,7 @@ class DashboardCoordinator {
       errorText,
       resumeCommands: parseResumeCommands(resumeRaw),
       lastSendError: existingState?.lastSendError ?? null,
+      lastReopenError: existingState?.lastReopenError ?? null,
     });
 
     this.markSyncDirty();
@@ -1763,7 +1797,7 @@ class DashboardCoordinator {
     // Remove pages belonging to deleted spaces (only on ready machines)
     for (const page of [...this.pages.values()]) {
       if (!isCurrent()) return;
-      if (!readyMachines.has(page.machine)) continue;
+      if (!readyMachines.has(page.machine) || this.dismissing.has(page.pageId)) continue;
       if (page.space && !validSpaceIds.has(page.space)) {
         await this.dismissPage(page.pageId);
       }
@@ -1772,7 +1806,7 @@ class DashboardCoordinator {
     const endedBySpace = new Map();
     for (const page of this.pages.values()) {
       if (!page.ended) continue;
-      if (!readyMachines.has(page.machine)) continue;
+      if (!readyMachines.has(page.machine) || this.dismissing.has(page.pageId)) continue;
       const key = `${page.machine ?? ""}:${page.space || "_none"}`;
       if (!endedBySpace.has(key)) endedBySpace.set(key, []);
       endedBySpace.get(key).push(page);
@@ -2332,58 +2366,143 @@ class DashboardCoordinator {
   // Open a shell for a page whose terminal is gone and move the page to it. An
   // agent finds its page by its terminal's ID, so without the move a resumed
   // agent would start an empty page. Resolves with the page's new ID.
-  async reopenTerminal(pageId, taskCx) {
+  async reopenTerminal(pageId, taskCx, { isAlive = () => true, closed = null } = {}) {
     const mainId = parentPageId(pageId) ?? pageId;
     const main = this.pages.get(mainId);
     if (!main?.ended || this.reopening.has(mainId) || this.hasTerminal(mainId)) return null;
     this.reopening.add(mainId);
-    main.lastReopenError = null;
     const moving = [mainId, ...this.getSubpageIds(mainId)];
+    const locked = new Set();
+    const lockId = (id) => {
+      this.dismissing.add(id);
+      locked.add(id);
+    };
+    for (const id of moving) {
+      const p = this.pages.get(id);
+      if (p) p.lastReopenError = null;
+    }
+
+    const { machine, baseTerminal: oldTid } = parsePageId(mainId);
+    const io = this.makeIo(machine);
+    const moved = [];
+    const waitTick = () =>
+      isAlive()
+        ? closed
+          ? Promise.race([taskCx.sleep(50), closed])
+          : taskCx.sleep(50)
+        : exec("sleep", ["0.05"], { timeout: 1000 }).catch(() => {});
+
     try {
+      // Resolve a valid space on the page's own machine before opening a terminal,
+      // so we never leak an orphan terminal on another machine.
+      const allSpaces = spaces() ?? [];
+      const targetSpace =
+        (main.space && allSpaces.some((s) => s.id === main.space && (s.machine ?? null) === machine)
+          ? main.space
+          : null) ||
+        allSpaces.find((s) => (s.machine ?? null) === machine && s.active)?.id ||
+        allSpaces.find((s) => (s.machine ?? null) === machine)?.id ||
+        null;
+      if (!targetSpace) {
+        throw new Error(machine ? `no space available on ${machine}` : "no space available");
+      }
+
+      // Omit folder if the saved working directory was deleted (e.g. a removed worktree).
+      const candidateCwd = main.savedCwd || main.cwd || null;
+      const folder = candidateCwd && (await io.dirExists(candidateCwd)) ? candidateCwd : null;
+
       const before = new Set((panes() ?? []).map((p) => p.pane));
       run("tab.new", {
-        ...(main.space ? { space: main.space } : {}),
-        ...(main.savedCwd ? { folder: main.savedCwd } : {}),
+        space: targetSpace,
+        ...(folder ? { folder } : {}),
       });
       let pane = null;
       const deadline = Date.now() + NEW_TERMINAL_WAIT_MS;
       while (!pane && Date.now() < deadline) {
-        await taskCx.sleep(50);
-        const tab = focused()?.tab;
-        pane = (panes() ?? []).find((p) => p.terminal && p.tab === tab && !before.has(p.pane)) ?? null;
+        await waitTick();
+        const spaceTabs = new Set(
+          ((spaces() ?? []).find((s) => s.id === targetSpace)?.tabs ?? []).map((t) => t.id)
+        );
+        const focusedTab = focused()?.tab;
+        const fresh = (panes() ?? []).filter(
+          (p) => p.terminal && !before.has(p.pane) && spaceTabs.has(p.tab)
+        );
+        pane = fresh.find((p) => p.tab === focusedTab) ?? fresh[0] ?? null;
       }
       if (!pane) throw new Error("the new terminal did not open");
 
-      const { machine, baseTerminal: oldTid } = parsePageId(mainId);
       const { machine: newMachine, baseTerminal: newTid } = parsePageId(pane.terminal);
       if (newMachine !== machine) throw new Error("the new terminal opened on another machine");
-      const io = this.makeIo(machine);
-      const started = await this.getCreatedMs(pane.terminal, taskCx);
+      const started = await this.getCreatedMs(pane.terminal, isAlive() ? taskCx : null);
 
-      // As in dismissPage: no sync may write these folders while they move.
-      for (const id of moving) this.dismissing.add(id);
-      const oldPanes = [...this.pagePanes].filter(([, id]) => moving.includes(id)).map(([p]) => p);
       const renamed = (id) => pane.terminal + id.slice(mainId.length);
+      // Lock both old and new IDs so no sync or watchFolder touches either folder mid-move.
       for (const id of moving) {
-        await this.pageSyncs.get(id)?.catch(() => {});
+        lockId(id);
+        lockId(renamed(id));
+      }
+      await Promise.all([...locked].map((id) => this.pageSyncs.get(id)?.catch(() => {})));
+
+      // Pre-flight: read all metadata and check destinations before mutating disk.
+      const escapedOldTid = oldTid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const linkRe = new RegExp(`dashboard://${escapedOldTid}(?=--|["/])`, "g");
+      const plan = [];
+      for (const id of moving) {
         const page = this.pages.get(id);
         if (!page) continue;
+        const newId = renamed(id);
         const dir = page.pageDir;
-        const newDir = `${dir.slice(0, dir.lastIndexOf("/"))}/${parsePageId(renamed(id)).dirName}`;
-        const meta = JSON.parse(await io.readTextStrict(`${dir}/meta.json`));
-        await io.rename(dir, newDir);
-        await io.writeText(
-          `${newDir}/meta.json`,
-          JSON.stringify({ ...meta, terminal: newTid, started }, null, 2)
-        );
-        const source = page.source?.replaceAll(
-          new RegExp(`dashboard://${oldTid}(?=--|["/])`, "g"),
-          `dashboard://${newTid}`
-        );
-        if (source && source !== page.source) await io.writeText(`${newDir}/page.oui`, source);
+        const newDir = `${dir.slice(0, dir.lastIndexOf("/"))}/${parsePageId(newId).dirName}`;
+        if (await io.pathExists(newDir)) {
+          throw new Error(`target folder already exists: ${parsePageId(newId).dirName}`);
+        }
+        const origMetaRaw = await io.readTextStrict(`${dir}/meta.json`);
+        const meta = JSON.parse(origMetaRaw);
+        const nextMetaRaw = JSON.stringify({ ...meta, terminal: newTid, started }, null, 2);
+        const origSource = page.source ?? "";
+        const nextSource = origSource ? origSource.replaceAll(linkRe, `dashboard://${newTid}`) : origSource;
+        plan.push({
+          id,
+          newId,
+          page,
+          dir,
+          newDir,
+          origMetaRaw,
+          nextMetaRaw,
+          origSource,
+          nextSource,
+          sourceChanged: Boolean(nextSource && nextSource !== origSource),
+        });
+      }
+
+      // Write updated meta.json and page.oui BEFORE renaming dir -> newDir so
+      // newDir appears atomically with started === newStarted (another Herdr
+      // window or device never sees old meta.started under the live newTid).
+      for (const item of plan) {
+        const rec = { item, metaWritten: false, sourceWritten: false, renamed: false };
+        moved.push(rec);
+        await io.writeText(`${item.dir}/meta.json`, item.nextMetaRaw);
+        rec.metaWritten = true;
+        if (item.sourceChanged) {
+          await io.writeText(`${item.dir}/page.oui`, item.nextSource);
+          rec.sourceWritten = true;
+        }
+        await io.renameExclusive(item.dir, item.newDir);
+        rec.renamed = true;
+      }
+
+      // Commit in-memory state only after all disk moves succeed.
+      const oldPanes = [...this.pagePanes].filter(([, id]) => moving.includes(id)).map(([p]) => p);
+      for (const item of plan) {
         // Carries over unsent answers; the next sync reads the rest from disk.
-        this.pages.set(renamed(id), { ...page, pageId: renamed(id), pageDir: newDir, terminal: pane.terminal });
-        this.removePage(id);
+        this.pages.set(item.newId, {
+          ...item.page,
+          pageId: item.newId,
+          pageDir: item.newDir,
+          terminal: pane.terminal,
+          started,
+        });
+        this.removePage(item.id);
       }
 
       if (oldPanes.length > 0) {
@@ -2401,11 +2520,20 @@ class DashboardCoordinator {
       for (const p of oldPanes) run("pane.close", { pane: p });
       return renamed(pageId);
     } catch (e) {
-      const page = this.pages.get(pageId);
+      // Roll back any folders already touched so main and sub-dashboards never split.
+      for (const rec of moved.reverse()) {
+        const { item } = rec;
+        try {
+          if (rec.renamed) await io.renameExclusive(item.newDir, item.dir);
+          if (rec.sourceWritten) await io.writeText(`${item.dir}/page.oui`, item.origSource);
+          if (rec.metaWritten) await io.writeText(`${item.dir}/meta.json`, item.origMetaRaw);
+        } catch {}
+      }
+      const page = this.pages.get(pageId) ?? this.pages.get(mainId);
       if (page) page.lastReopenError = String(e?.message ?? e);
       return null;
     } finally {
-      for (const id of moving) this.dismissing.delete(id);
+      for (const id of locked) this.dismissing.delete(id);
       this.reopening.delete(mainId);
       this.notifyAll();
       this.requestSync();
