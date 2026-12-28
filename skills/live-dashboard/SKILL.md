@@ -48,7 +48,7 @@ Most of these take a patch of one to three statements. Skip the ones the user co
 
 Lead with what needs the user's eyes or decision:
 - **Status at a glance:** open with a concise header and KPI cards (`OverviewCardBlock`) or status callouts so the user reads the current state in seconds.
-- **Decisions up front:** one card per open decision with concrete options and a clear recommendation. Never bury a question in prose. Before you ask, check the conversation (and in Herdr `$PAGE_DIR/answers.jsonl`) for an answer they already gave. Write the question for someone who hasn't seen your work: what it decides, and what each option leads to.
+- **Decisions up front:** one card per open decision with concrete options and a clear recommendation. Never bury a question in prose. Before you ask, check the conversation (and in Herdr `$PAGE_DIR/answers.jsonl`) for an answer they already gave. Write for someone who hasn't seen your work. Explain what the question decides, what each option leads to, and why you recommend one over the others. Define project shorthand where you use it.
 
 ## Main page and sub-dashboards
 
